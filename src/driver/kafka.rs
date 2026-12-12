@@ -10,7 +10,7 @@ use tokio::sync::Mutex;
 
 use super::{Driver, with_timeout};
 use crate::config::Connection;
-use crate::model::{ActionSpec, Node, Preview, QueryResult};
+use crate::model::{ActionSpec, Node, NodeKind, Preview, PropSection, QueryResult, ScriptKind};
 
 pub struct Kafka {
     brokers: Vec<String>,
@@ -213,7 +213,7 @@ impl Driver for Kafka {
                 .await?
                 .into_iter()
                 .map(|(name, parts)| {
-                    Node::new(path, name, "mail-send-receive-symbolic", true)
+                    Node::new(path, name, NodeKind::Topic, true)
                         .detail(format!("{} partisi", parts.len()))
                 })
                 .collect(),
@@ -232,7 +232,7 @@ impl Driver for Kafka {
                         Err(e) => format!("error: {e}"),
                     };
                     out.push(
-                        Node::new(path, p.to_string(), "view-list-symbolic", false).detail(detail),
+                        Node::new(path, p.to_string(), NodeKind::Partition, false).detail(detail),
                     );
                 }
                 out
@@ -254,6 +254,100 @@ impl Driver for Kafka {
             }),
             _ => None,
         }
+    }
+
+    fn scripts(&self, path: &[String]) -> Vec<ScriptKind> {
+        match path {
+            [_] => vec![ScriptKind::Select, ScriptKind::Insert, ScriptKind::Drop],
+            _ => Vec::new(),
+        }
+    }
+
+    async fn script(&self, path: &[String], kind: ScriptKind) -> Result<Preview> {
+        let [topic] = path else {
+            bail!("script tidak tersedia untuk objek ini")
+        };
+        let t = shell_words::quote(topic);
+        let text = match kind {
+            ScriptKind::Select => format!("consume {t} 50"),
+            ScriptKind::Insert => format!("produce {t} '<value>' '<key>'"),
+            ScriptKind::Drop => format!("delete-topic {t}"),
+            _ => bail!("script {} tidak tersedia untuk topic", kind.label()),
+        };
+        Ok(Preview {
+            database: None,
+            text,
+        })
+    }
+
+    async fn properties(&self, path: &[String]) -> Result<Vec<PropSection>> {
+        Ok(match path {
+            [] => {
+                let topics = self.topics().await?;
+                vec![
+                    PropSection::rows(
+                        "Cluster",
+                        vec![
+                            ("Broker".into(), self.brokers.join(", ")),
+                            ("Jumlah topic".into(), topics.len().to_string()),
+                        ],
+                    ),
+                    PropSection::table(
+                        "Topic",
+                        QueryResult::table(
+                            vec!["topic".into(), "partisi".into()],
+                            topics
+                                .into_iter()
+                                .map(|(n, p)| vec![n, p.len().to_string()])
+                                .collect(),
+                            self.limit,
+                        ),
+                    ),
+                ]
+            }
+            [topic] => {
+                let parts = self
+                    .topics()
+                    .await?
+                    .into_iter()
+                    .find(|(n, _)| n == topic)
+                    .map(|t| t.1)
+                    .context("topic tidak ditemukan")?;
+                let mut rows = Vec::new();
+                let mut total = 0;
+                for p in &parts {
+                    let (lo, hi) = self.offsets(topic, *p).await?;
+                    total += hi - lo;
+                    rows.push(vec![
+                        p.to_string(),
+                        lo.to_string(),
+                        hi.to_string(),
+                        (hi - lo).to_string(),
+                    ]);
+                }
+                vec![
+                    PropSection::rows(
+                        "Topic",
+                        vec![
+                            ("Nama".into(), topic.clone()),
+                            ("Partisi".into(), parts.len().to_string()),
+                            ("Pesan tersimpan".into(), total.to_string()),
+                        ],
+                    ),
+                    PropSection::table(
+                        "Partisi",
+                        QueryResult::table(
+                            ["partisi", "offset_awal", "offset_akhir", "pesan"]
+                                .map(String::from)
+                                .to_vec(),
+                            rows,
+                            self.limit,
+                        ),
+                    ),
+                ]
+            }
+            _ => bail!("tidak ada properti untuk objek ini"),
+        })
     }
 
     async fn execute(&self, _database: Option<&str>, text: &str) -> Result<QueryResult> {
@@ -385,6 +479,19 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(r.rows.last().unwrap()[3], "hello world");
+        let props = d.properties(std::slice::from_ref(&topic)).await.unwrap();
+        assert!(
+            props[0]
+                .rows
+                .iter()
+                .any(|(k, v)| k == "Pesan tersimpan" && v == "1")
+        );
+        d.properties(&[]).await.unwrap();
+        let drop = d
+            .script(std::slice::from_ref(&topic), ScriptKind::Drop)
+            .await
+            .unwrap();
+        assert_eq!(drop.text, format!("delete-topic {topic}"));
         d.execute(None, &format!("delete-topic {topic}"))
             .await
             .unwrap();

@@ -9,7 +9,7 @@ use tokio::sync::Mutex;
 
 use super::{Driver, pick_db, with_timeout};
 use crate::config::Connection;
-use crate::model::{ActionSpec, Node, Preview, QueryResult};
+use crate::model::{ActionSpec, Node, NodeKind, Preview, PropSection, QueryResult, ScriptKind};
 
 pub struct Mongo {
     host: String,
@@ -66,6 +66,18 @@ impl Mongo {
         let client = Client::with_options(opts)?;
         *guard = Some(client.clone());
         Ok(client)
+    }
+
+    async fn indexes(&self, db: &str, coll: &str) -> Result<Vec<Document>> {
+        let reply = self
+            .command(db, mongodb::bson::doc! { "listIndexes": coll })
+            .await?;
+        Ok(reply
+            .get_document("cursor")
+            .ok()
+            .and_then(|c| c.get_array("firstBatch").ok())
+            .map(|b| b.iter().filter_map(|d| d.as_document().cloned()).collect())
+            .unwrap_or_default())
     }
 
     async fn command(&self, db: &str, cmd: Document) -> Result<Document> {
@@ -160,7 +172,7 @@ impl Driver for Mongo {
         vec![
             ActionSpec::query(
                 "Statistik database",
-                "dbStats pada database aktif",
+                "dbStats pada database yang dipilih",
                 r#"{"dbStats": 1, "scale": 1024}"#,
             ),
             ActionSpec::query(
@@ -192,7 +204,7 @@ impl Driver for Mongo {
                 .toast(),
             ActionSpec::query(
                 "Hapus database",
-                "dropDatabase pada database aktif di tab Query",
+                "dropDatabase pada database yang dipilih di atas",
                 r#"{"dropDatabase": 1}"#,
             )
             .danger()
@@ -230,7 +242,7 @@ impl Driver for Mongo {
                         .and_then(|s| s.as_f64().or_else(|| s.as_i64().map(|i| i as f64)))
                         .map(|b| format!("{:.1} MB", b / 1_048_576.0))
                         .unwrap_or_default();
-                    out.push(Node::new(path, name, "drive-harddisk-symbolic", true).detail(size));
+                    out.push(Node::new(path, name, NodeKind::Database, true).detail(size));
                 }
                 out
             }
@@ -242,9 +254,22 @@ impl Driver for Mongo {
                 names.sort();
                 names
                     .into_iter()
-                    .map(|n| Node::new(path, n, "x-office-spreadsheet-symbolic", false))
+                    .map(|n| Node::new(path, n, NodeKind::Collection, true))
                     .collect()
             }
+            [db, coll] => self
+                .indexes(db, coll)
+                .await?
+                .into_iter()
+                .map(|ix| {
+                    let name = ix.get_str("name").unwrap_or_default().to_string();
+                    let mut detail = ix.get("key").map(show).unwrap_or_default();
+                    if ix.get_bool("unique").unwrap_or(false) {
+                        detail.push_str(" · unique");
+                    }
+                    Node::new(path, name, NodeKind::Index, false).detail(detail)
+                })
+                .collect(),
             _ => Vec::new(),
         })
     }
@@ -253,7 +278,8 @@ impl Driver for Mongo {
         match path {
             [db, coll] => Some(Preview {
                 database: Some(db.clone()),
-                text: serde_json::json!({ "find": coll, "filter": {}, "limit": 50 }).to_string(),
+                text: serde_json::json!({ "find": coll, "filter": {}, "limit": self.limit })
+                    .to_string(),
             }),
             [db] => Some(Preview {
                 database: Some(db.clone()),
@@ -261,6 +287,140 @@ impl Driver for Mongo {
             }),
             _ => None,
         }
+    }
+
+    fn scripts(&self, path: &[String]) -> Vec<ScriptKind> {
+        use ScriptKind::*;
+        match path {
+            [_] => vec![Drop],
+            [_, _] => vec![Create, Select, Insert, Update, Delete, Drop],
+            [_, _, _] => vec![Create, Drop],
+            _ => Vec::new(),
+        }
+    }
+
+    async fn script(&self, path: &[String], kind: ScriptKind) -> Result<Preview> {
+        use ScriptKind::*;
+        use serde_json::json;
+        let text = match (path, kind) {
+            ([_], Drop) => json!({ "dropDatabase": 1 }),
+            ([_, c], Create) => json!({ "create": c }),
+            ([_, c], Select) => {
+                json!({ "find": c, "filter": {}, "sort": { "_id": -1 }, "limit": self.limit })
+            }
+            ([_, c], Insert) => json!({ "insert": c, "documents": [{}] }),
+            // Filters that match nothing until edited.
+            ([_, c], Update) => json!({
+                "update": c,
+                "updates": [{ "q": { "_id": "<ganti>" }, "u": { "$set": {} }, "multi": false }]
+            }),
+            ([_, c], Delete) => {
+                json!({ "delete": c, "deletes": [{ "q": { "_id": "<ganti>" }, "limit": 1 }] })
+            }
+            ([_, c], Drop) => json!({ "drop": c }),
+            ([db, c, name], Create) => {
+                let mut ix = self
+                    .indexes(db, c)
+                    .await?
+                    .into_iter()
+                    .find(|i| i.get_str("name").is_ok_and(|n| n == name))
+                    .context("index tidak ditemukan")?;
+                ix.remove("v");
+                ix.remove("ns");
+                let ix: serde_json::Value = Bson::Document(ix).into_relaxed_extjson();
+                json!({ "createIndexes": c, "indexes": [ix] })
+            }
+            ([_, c, name], Drop) => json!({ "dropIndexes": c, "index": name }),
+            _ => bail!("script {} tidak tersedia untuk objek ini", kind.label()),
+        };
+        Ok(Preview {
+            database: path.first().cloned(),
+            text: serde_json::to_string_pretty(&text)?,
+        })
+    }
+
+    async fn properties(&self, path: &[String]) -> Result<Vec<PropSection>> {
+        let kv = |d: &Document| {
+            d.iter()
+                .map(|(k, v)| (k.clone(), show(v)))
+                .collect::<Vec<_>>()
+        };
+        Ok(match path {
+            [] => {
+                let info = self
+                    .command("admin", mongodb::bson::doc! { "buildInfo": 1 })
+                    .await?;
+                let mut rows = vec![(
+                    "Versi".to_string(),
+                    info.get_str("version").unwrap_or("?").to_string(),
+                )];
+                if let Ok(status) = self
+                    .command("admin", mongodb::bson::doc! { "serverStatus": 1 })
+                    .await
+                {
+                    for key in ["host", "uptime", "process"] {
+                        if let Some(v) = status.get(key) {
+                            rows.push((key.to_string(), show(v)));
+                        }
+                    }
+                    if let Ok(c) = status.get_document("connections") {
+                        rows.push(("connections".into(), show(&Bson::Document(c.clone()))));
+                    }
+                }
+                let dbs = self
+                    .command("admin", mongodb::bson::doc! { "listDatabases": 1 })
+                    .await?;
+                vec![
+                    PropSection::rows("Server", rows),
+                    PropSection::table("Database", reply_table(&dbs, self.limit)),
+                ]
+            }
+            [db] => {
+                let stats = self
+                    .command(db, mongodb::bson::doc! { "dbStats": 1, "scale": 1024 })
+                    .await?;
+                vec![PropSection::rows("dbStats (KB)", kv(&stats))]
+            }
+            [db, coll] => {
+                let reply = self
+                    .command(
+                        db,
+                        mongodb::bson::doc! {
+                            "aggregate": coll.as_str(),
+                            "pipeline": [{ "$collStats": { "storageStats": { "scale": 1024 } } }],
+                            "cursor": {},
+                        },
+                    )
+                    .await?;
+                let stats = reply
+                    .get_document("cursor")
+                    .ok()
+                    .and_then(|c| c.get_array("firstBatch").ok())
+                    .and_then(|b| b.first())
+                    .and_then(|d| d.as_document())
+                    .and_then(|d| d.get_document("storageStats").ok())
+                    .cloned()
+                    .unwrap_or_default();
+                let rows = [
+                    "count",
+                    "size",
+                    "avgObjSize",
+                    "storageSize",
+                    "nindexes",
+                    "totalIndexSize",
+                    "capped",
+                ]
+                .iter()
+                .filter_map(|k| stats.get(*k).map(|v| (k.to_string(), show(v))))
+                .collect();
+                let indexes = self.indexes(db, coll).await?;
+                vec![
+                    PropSection::rows("Statistik (KB)", rows),
+                    PropSection::table("Index", docs_table(&indexes, self.limit)),
+                ]
+            }
+            _ => bail!("tidak ada properti untuk objek ini"),
+        })
     }
 
     async fn execute(&self, database: Option<&str>, text: &str) -> Result<QueryResult> {
@@ -317,5 +477,48 @@ mod tests {
         assert!(!d.browse(&[]).await.unwrap().is_empty());
         let r = d.execute(Some("admin"), r#"{"ping": 1}"#).await.unwrap();
         assert_eq!(r.rows[0][0], "ok");
+        // Collection tree, scripts and properties on a throwaway database.
+        let db = format!("dbdeck_test_{}", std::process::id());
+        d.execute(
+            Some(&db),
+            r#"{"insert": "books", "documents": [{"title": "a"}, {"title": "b"}]}"#,
+        )
+        .await
+        .unwrap();
+        d.execute(Some(&db), r#"{"createIndexes": "books", "indexes": [{"key": {"title": 1}, "name": "title_1", "unique": true}]}"#)
+            .await
+            .unwrap();
+        let colls = d.browse(std::slice::from_ref(&db)).await.unwrap();
+        assert_eq!(colls[0].kind, NodeKind::Collection);
+        let idx = d.browse(&colls[0].path).await.unwrap();
+        assert!(
+            idx.iter()
+                .any(|i| i.label == "title_1" && i.detail.contains("unique")),
+            "{idx:?}"
+        );
+        let props = d.properties(&colls[0].path).await.unwrap();
+        assert!(
+            props[0].rows.iter().any(|(k, v)| k == "count" && v == "2"),
+            "{props:?}"
+        );
+        let title = idx.iter().find(|i| i.label == "title_1").unwrap();
+        let create = d.script(&title.path, ScriptKind::Create).await.unwrap();
+        d.execute(
+            Some(&db),
+            &d.script(&title.path, ScriptKind::Drop).await.unwrap().text,
+        )
+        .await
+        .unwrap();
+        d.execute(Some(&db), &create.text).await.unwrap();
+        for k in d.scripts(&colls[0].path) {
+            d.script(&colls[0].path, k).await.unwrap();
+        }
+        let drop = d
+            .script(std::slice::from_ref(&db), ScriptKind::Drop)
+            .await
+            .unwrap();
+        d.execute(drop.database.as_deref(), &drop.text)
+            .await
+            .unwrap();
     }
 }

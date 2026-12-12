@@ -11,7 +11,7 @@ use anyhow::{Result, bail};
 use async_trait::async_trait;
 
 use crate::config::{Connection, UiConfig};
-use crate::model::{ActionSpec, Node, Preview, QueryResult};
+use crate::model::{ActionSpec, Node, Preview, PropSection, QueryResult, ScriptKind};
 
 mod kafka;
 mod mongodb;
@@ -45,6 +45,33 @@ pub trait Driver: Send + Sync {
     /// What to run when a browser node is activated.
     fn preview(&self, _path: &[String]) -> Option<Preview> {
         None
+    }
+
+    /// Value for the Query tab's context field when a query is started from a node.
+    fn context_of(&self, path: &[String]) -> Option<String> {
+        self.context_label()?;
+        path.first().cloned()
+    }
+
+    /// "Script as …" entries offered for a browser node.
+    fn scripts(&self, _path: &[String]) -> Vec<ScriptKind> {
+        Vec::new()
+    }
+
+    /// Generate a script for a node. It is opened in a new Query tab, never run directly.
+    async fn script(&self, _path: &[String], kind: ScriptKind) -> Result<Preview> {
+        bail!("script {} tidak tersedia untuk objek ini", kind.label())
+    }
+
+    /// Sections for the Properties tab of a node; `[]` is the server itself.
+    async fn properties(&self, path: &[String]) -> Result<Vec<PropSection>> {
+        match path {
+            [] => Ok(vec![PropSection::rows(
+                "Server",
+                vec![("Versi".into(), self.ping().await?)],
+            )]),
+            _ => bail!("tidak ada properti untuk objek ini"),
+        }
     }
 
     /// Run text typed in the Query tab. `database` is the context field (may be empty).
@@ -120,5 +147,148 @@ pub(crate) fn pick_db<'a>(database: Option<&'a str>, default: &'a str) -> &'a st
     match database.map(str::trim) {
         Some(d) if !d.is_empty() => d,
         _ => default,
+    }
+}
+
+/// One column for the SELECT / INSERT / UPDATE / DELETE script templates.
+pub(crate) struct DmlColumn {
+    pub name: String,
+    pub ty: String,
+    pub pk: bool,
+    /// Identity / computed columns are left out of INSERT and UPDATE.
+    pub generated: bool,
+}
+
+/// SQL dialect details for [`dml`].
+pub(crate) struct Dialect {
+    pub quote: fn(&str) -> String,
+    /// `true`: `SELECT TOP n`, `false`: `LIMIT n`.
+    pub top: bool,
+    /// Always-false condition so an unedited UPDATE/DELETE template changes nothing.
+    pub never: &'static str,
+}
+
+/// SELECT / INSERT / UPDATE / DELETE templates for "Script as".
+pub(crate) fn dml(
+    kind: ScriptKind,
+    q: &str,
+    cols: &[DmlColumn],
+    limit: usize,
+    d: &Dialect,
+) -> String {
+    let quote = d.quote;
+    let list = |cols: &[&DmlColumn]| {
+        cols.iter()
+            .map(|c| quote(&c.name))
+            .collect::<Vec<_>>()
+            .join(",\n    ")
+    };
+    let all: Vec<&DmlColumn> = cols.iter().collect();
+    let writable: Vec<&DmlColumn> = cols.iter().filter(|c| !c.generated).collect();
+    let keys = {
+        let k: Vec<String> = cols
+            .iter()
+            .filter(|c| c.pk)
+            .map(|c| format!("{} = ...", quote(&c.name)))
+            .collect();
+        if k.is_empty() {
+            "<kolom> = ...".to_string()
+        } else {
+            k.join(" AND ")
+        }
+    };
+    // `    NULL, -- name type` lines, the last one without comma.
+    let values = |cols: &[&DmlColumn], assign: bool| {
+        cols.iter()
+            .enumerate()
+            .map(|(i, c)| {
+                let comma = if i + 1 < cols.len() { "," } else { "" };
+                if assign {
+                    format!("    {} = NULL{comma} -- {}", quote(&c.name), c.ty)
+                } else {
+                    format!("    NULL{comma} -- {} {}", c.name, c.ty)
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    match kind {
+        ScriptKind::Select if d.top => {
+            format!("SELECT TOP ({limit})\n    {}\nFROM {q};", list(&all))
+        }
+        ScriptKind::Select => format!("SELECT\n    {}\nFROM {q}\nLIMIT {limit};", list(&all)),
+        ScriptKind::Insert => format!(
+            "INSERT INTO {q} (\n    {}\n) VALUES (\n{}\n);",
+            list(&writable),
+            values(&writable, false)
+        ),
+        ScriptKind::Update => {
+            let set: Vec<&DmlColumn> = writable.iter().copied().filter(|c| !c.pk).collect();
+            format!(
+                "UPDATE {q} SET\n{}\nWHERE {} -- ganti dengan kondisi, mis. {keys}\n;",
+                values(&set, true),
+                d.never
+            )
+        }
+        ScriptKind::Delete => format!(
+            "DELETE FROM {q}\nWHERE {} -- ganti dengan kondisi, mis. {keys}\n;",
+            d.never
+        ),
+        _ => String::new(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn cols() -> Vec<DmlColumn> {
+        vec![
+            DmlColumn {
+                name: "id".into(),
+                ty: "int".into(),
+                pk: true,
+                generated: true,
+            },
+            DmlColumn {
+                name: "name".into(),
+                ty: "text".into(),
+                pk: false,
+                generated: false,
+            },
+        ]
+    }
+
+    const PG: Dialect = Dialect {
+        quote: |s| format!("\"{s}\""),
+        top: false,
+        never: "false",
+    };
+
+    #[test]
+    fn insert_skips_generated_columns() {
+        let s = dml(ScriptKind::Insert, "t", &cols(), 10, &PG);
+        assert!(s.contains("\"name\""));
+        assert!(!s.contains("\"id\""));
+    }
+
+    #[test]
+    fn update_and_delete_never_match_unedited() {
+        for k in [ScriptKind::Update, ScriptKind::Delete] {
+            let s = dml(k, "t", &cols(), 10, &PG);
+            assert!(s.contains("WHERE false"), "{s}");
+            assert!(s.contains("\"id\" = ..."), "{s}");
+        }
+    }
+
+    #[test]
+    fn select_uses_dialect_limit() {
+        let top = Dialect {
+            quote: |s| format!("[{s}]"),
+            top: true,
+            never: "1 = 0",
+        };
+        assert!(dml(ScriptKind::Select, "t", &cols(), 7, &top).starts_with("SELECT TOP (7)"));
+        assert!(dml(ScriptKind::Select, "t", &cols(), 7, &PG).ends_with("LIMIT 7;"));
     }
 }

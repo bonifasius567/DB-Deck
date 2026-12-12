@@ -6,13 +6,13 @@ use std::rc::Rc;
 use adw::prelude::*;
 use gtk::glib;
 
-use super::query::QueryPage;
-use super::{Ctx, text_viewer};
+use super::{Ctx, OpenQuery, text_viewer};
 use crate::model::{ActionKind, ActionSpec, OutputMode};
 use crate::{podman, runtime};
 
-/// Run an action end to end. `open_query` switches to the Query tab.
-pub async fn run(ctx: Rc<Ctx>, spec: ActionSpec, query: Rc<QueryPage>, open_query: Rc<dyn Fn()>) {
+/// Run an action end to end. `database` is the context chosen on the Maintenance tab;
+/// `open_query` shows "show" query results in a new Query tab.
+pub async fn run(ctx: Rc<Ctx>, spec: ActionSpec, database: Option<String>, open_query: OpenQuery) {
     let Some(command) = prompt(&ctx, &spec).await else {
         return;
     };
@@ -42,10 +42,9 @@ pub async fn run(ctx: Rc<Ctx>, spec: ActionSpec, query: Rc<QueryPage>, open_quer
 
     match spec.kind {
         ActionKind::Query => {
-            let db = spec.database.clone().or_else(|| query.current_db());
+            let db = spec.database.clone().or(database);
             if spec.output == OutputMode::Show {
-                open_query();
-                query.run_text(db, &command);
+                open_query(db, command);
                 return;
             }
             let driver = ctx.driver.clone();

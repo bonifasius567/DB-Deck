@@ -15,6 +15,7 @@ pub struct QueryPage {
     pub widget: gtk::Paned,
     ctx: Rc<Ctx>,
     buffer: gtk::TextBuffer,
+    editor: gtk::TextView,
     db_entry: gtk::Entry,
     run_button: gtk::Button,
     spinner: gtk::Spinner,
@@ -66,7 +67,7 @@ impl QueryPage {
         bar.append(&spinner);
         let run_button = gtk::Button::builder()
             .label("Jalankan")
-            .tooltip_text("Jalankan (Ctrl+Enter)")
+            .tooltip_text("Jalankan (Ctrl+Enter / F5)")
             .build();
         run_button.add_css_class("suggested-action");
         bar.append(&run_button);
@@ -135,6 +136,7 @@ impl QueryPage {
             widget,
             ctx,
             buffer,
+            editor: editor.clone(),
             db_entry,
             run_button,
             spinner,
@@ -156,9 +158,9 @@ impl QueryPage {
         let keys = gtk::EventControllerKey::new();
         let t = this.clone();
         keys.connect_key_pressed(move |_, key, _, mods| {
-            if mods.contains(gdk::ModifierType::CONTROL_MASK)
-                && matches!(key, gdk::Key::Return | gdk::Key::KP_Enter)
-            {
+            let ctrl_enter = mods.contains(gdk::ModifierType::CONTROL_MASK)
+                && matches!(key, gdk::Key::Return | gdk::Key::KP_Enter);
+            if ctrl_enter || key == gdk::Key::F5 {
                 t.run();
                 return glib::Propagation::Stop;
             }
@@ -226,6 +228,19 @@ impl QueryPage {
     pub fn current_db(&self) -> Option<String> {
         let t = self.db_entry.text().trim().to_string();
         (!t.is_empty()).then_some(t)
+    }
+
+    /// Put `text` in the editor (and optionally switch database) without running it.
+    pub fn set_text(&self, database: Option<String>, text: &str) {
+        if let Some(db) = database {
+            self.db_entry.set_text(&db);
+        }
+        self.buffer.set_text(text);
+        self.buffer.place_cursor(&self.buffer.start_iter());
+    }
+
+    pub fn focus_editor(&self) {
+        self.editor.grab_focus();
     }
 
     /// Put `text` in the editor (and optionally switch database), then run it.
@@ -330,7 +345,7 @@ fn fmt_elapsed(d: Duration) -> String {
 }
 
 /// Build a ColumnView for a result. Rows are `Rc<Vec<String>>` in BoxedAnyObjects.
-fn result_grid(r: &QueryResult) -> gtk::ColumnView {
+pub(super) fn result_grid(r: &QueryResult) -> gtk::ColumnView {
     let store = gio::ListStore::new::<glib::BoxedAnyObject>();
     let rows: Vec<glib::BoxedAnyObject> = r
         .rows

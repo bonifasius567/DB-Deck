@@ -2,42 +2,234 @@
 
 use serde::Deserialize;
 
+/// What a browser node represents. Decides its icon, whether it can be
+/// filtered away and which context-menu entries it gets.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NodeKind {
+    Connection,
+    Database,
+    Schema,
+    /// Grouping node such as "Tables" or "Indexes".
+    Folder,
+    Table,
+    View,
+    MatView,
+    Function,
+    Procedure,
+    Sequence,
+    Column,
+    /// Column that is part of the primary key.
+    KeyColumn,
+    Index,
+    Constraint,
+    Trigger,
+    Collection,
+    Key,
+    Topic,
+    Partition,
+    /// "Loading…" / "(empty)" rows.
+    Placeholder,
+    Error,
+}
+
+impl NodeKind {
+    pub fn icon(self) -> &'static str {
+        match self {
+            Self::Connection => "network-server-symbolic",
+            Self::Database => "drive-harddisk-symbolic",
+            Self::Schema => "folder-symbolic",
+            Self::Folder => "folder-open-symbolic",
+            Self::Table | Self::Collection => "x-office-spreadsheet-symbolic",
+            Self::View | Self::MatView => "view-paged-symbolic",
+            Self::Function | Self::Procedure => "system-run-symbolic",
+            Self::Sequence => "view-sort-ascending-symbolic",
+            Self::Column => "text-x-generic-symbolic",
+            Self::KeyColumn => "dialog-password-symbolic",
+            Self::Index => "view-list-ordered-symbolic",
+            Self::Constraint => "emblem-important-symbolic",
+            Self::Trigger => "media-playlist-shuffle-symbolic",
+            Self::Key => "text-x-generic-symbolic",
+            Self::Topic => "mail-send-receive-symbolic",
+            Self::Partition => "view-list-symbolic",
+            Self::Placeholder => "content-loading-symbolic",
+            Self::Error => "dialog-error-symbolic",
+        }
+    }
+
+    /// Structural nodes that stay visible while the tree is filtered.
+    pub fn is_container(self) -> bool {
+        matches!(
+            self,
+            Self::Connection | Self::Database | Self::Schema | Self::Folder
+        )
+    }
+
+    /// Table-like objects that can be queried with "Select Top N".
+    pub fn is_relation(self) -> bool {
+        matches!(
+            self,
+            Self::Table | Self::View | Self::MatView | Self::Collection
+        )
+    }
+}
+
 /// One entry in the object browser tree.
 #[derive(Clone, Debug)]
 pub struct Node {
-    /// Full path from the root, e.g. `["mydb", "public", "users"]`.
+    /// Full path of keys from the root, e.g. `["mydb", "public", "@tables", "users"]`.
+    /// A key may differ from the label (folders, encoded `schema␟name`, oids).
     pub path: Vec<String>,
     pub label: String,
     /// Secondary text shown dimmed next to the label (type, size, offsets, ...).
     pub detail: String,
-    pub icon: &'static str,
+    pub kind: NodeKind,
     /// Whether the node has children (`Driver::browse` is called with its path).
     pub expandable: bool,
 }
 
 impl Node {
+    /// Node whose key is its label.
     pub fn new(
         parent: &[String],
         label: impl Into<String>,
-        icon: &'static str,
+        kind: NodeKind,
         expandable: bool,
     ) -> Self {
         let label = label.into();
+        Self::keyed(parent, label.clone(), label, kind, expandable)
+    }
+
+    /// Node with a path key that differs from the shown label.
+    pub fn keyed(
+        parent: &[String],
+        key: impl Into<String>,
+        label: impl Into<String>,
+        kind: NodeKind,
+        expandable: bool,
+    ) -> Self {
         let mut path = parent.to_vec();
-        path.push(label.clone());
+        path.push(key.into());
         Self {
             path,
-            label,
+            label: label.into(),
             detail: String::new(),
-            icon,
+            kind,
             expandable,
         }
+    }
+
+    /// Expandable folder node (`key` usually starts with `@`).
+    pub fn folder(parent: &[String], key: &str, label: &str) -> Self {
+        Self::keyed(parent, key, label, NodeKind::Folder, true)
     }
 
     pub fn detail(mut self, detail: impl Into<String>) -> Self {
         self.detail = detail.into();
         self
     }
+
+    pub fn icon(&self) -> &'static str {
+        self.kind.icon()
+    }
+}
+
+/// Separator used to pack two names into one path key (`schema␟name`).
+const KEY_SEP: char = '\u{1f}';
+
+pub fn join_key(a: &str, b: &str) -> String {
+    format!("{a}{KEY_SEP}{b}")
+}
+
+/// Inverse of [`join_key`]; a key without separator is `("", key)`.
+pub fn split_key(key: &str) -> (&str, &str) {
+    key.split_once(KEY_SEP).unwrap_or(("", key))
+}
+
+/// Kinds of "Script as …" entries in the browser context menu.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ScriptKind {
+    Create,
+    Select,
+    Insert,
+    Update,
+    Delete,
+    Drop,
+    Execute,
+}
+
+impl ScriptKind {
+    pub const ALL: [ScriptKind; 7] = [
+        Self::Create,
+        Self::Select,
+        Self::Insert,
+        Self::Update,
+        Self::Delete,
+        Self::Drop,
+        Self::Execute,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Create => "CREATE",
+            Self::Select => "SELECT",
+            Self::Insert => "INSERT",
+            Self::Update => "UPDATE",
+            Self::Delete => "DELETE",
+            Self::Drop => "DROP",
+            Self::Execute => "EXECUTE",
+        }
+    }
+
+    pub fn id(self) -> &'static str {
+        match self {
+            Self::Create => "create",
+            Self::Select => "select",
+            Self::Insert => "insert",
+            Self::Update => "update",
+            Self::Delete => "delete",
+            Self::Drop => "drop",
+            Self::Execute => "execute",
+        }
+    }
+
+    pub fn from_id(id: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|k| k.id() == id)
+    }
+}
+
+/// One group on a Properties page: key/value rows and/or a table.
+#[derive(Clone, Debug, Default)]
+pub struct PropSection {
+    pub title: String,
+    pub rows: Vec<(String, String)>,
+    pub table: Option<QueryResult>,
+}
+
+impl PropSection {
+    pub fn rows(title: &str, rows: Vec<(String, String)>) -> Self {
+        Self {
+            title: title.into(),
+            rows,
+            table: None,
+        }
+    }
+
+    pub fn table(title: &str, table: QueryResult) -> Self {
+        Self {
+            title: title.into(),
+            rows: Vec::new(),
+            table: Some(table),
+        }
+    }
+}
+
+/// Column names + one row of values → key/value pairs.
+pub fn pairs(columns: &[&str], row: &[String]) -> Vec<(String, String)> {
+    columns
+        .iter()
+        .zip(row)
+        .map(|(c, v)| (c.to_string(), v.clone()))
+        .collect()
 }
 
 /// A tabular result. Everything is rendered as text.
@@ -235,6 +427,31 @@ mod tests {
     fn json_braces_are_not_params() {
         let a = ActionSpec::query("x", "", r#"{"dbStats": {"scale": 1}}"#);
         assert!(a.params().is_empty());
+    }
+
+    #[test]
+    fn keys_roundtrip() {
+        let k = join_key("dbo", "my.table");
+        assert_eq!(split_key(&k), ("dbo", "my.table"));
+        assert_eq!(split_key("plain"), ("", "plain"));
+    }
+
+    #[test]
+    fn node_paths_use_keys() {
+        let n = Node::folder(&["db".into()], "@tables", "Tables");
+        assert_eq!(n.path, ["db", "@tables"]);
+        assert_eq!(n.label, "Tables");
+        assert!(n.kind.is_container() && n.expandable);
+        let t = Node::new(&n.path, "users", NodeKind::Table, true);
+        assert_eq!(t.path, ["db", "@tables", "users"]);
+        assert!(t.kind.is_relation() && !t.kind.is_container());
+    }
+
+    #[test]
+    fn script_ids_roundtrip() {
+        for k in ScriptKind::ALL {
+            assert_eq!(ScriptKind::from_id(k.id()), Some(k));
+        }
     }
 
     #[test]

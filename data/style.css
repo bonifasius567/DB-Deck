@@ -44,3 +44,23 @@
 .toolbar-row {
   padding: 6px 10px;
 }
+
+/* Object Explorer */
+.object-tree row {
+  min-height: 26px;
+  padding-top: 1px;
+  padding-bottom: 1px;
+}
+.object-tree label.conn-label {
+  font-weight: bold;
+}
+.object-tree label.tree-detail {
+  font-size: 0.9em;
+}
+
+/* Properties tab */
+.prop-text {
+  padding: 10px 12px;
+  margin: 6px;
+  font-size: 0.95em;
+}

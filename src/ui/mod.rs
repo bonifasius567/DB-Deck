@@ -1,21 +1,26 @@
 //! GTK / libadwaita user interface.
 
 pub mod actions;
-pub mod browser;
-pub mod conn_view;
 #[cfg(debug_assertions)]
 pub mod debug;
+pub mod explorer;
 pub mod logs;
 pub mod maintenance;
+pub mod properties;
 pub mod query;
+pub mod tabs;
 pub mod window;
 
+use std::rc::Rc;
 use std::sync::Arc;
 
 use adw::prelude::*;
 
 use crate::config::{Connection, UiConfig};
 use crate::driver::Driver;
+
+/// Opens a new Query tab and runs `(database, text)` in it.
+pub type OpenQuery = Rc<dyn Fn(Option<String>, String)>;
 
 /// Everything a page of one connection needs.
 pub struct Ctx {

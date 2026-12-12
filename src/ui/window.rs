@@ -1,4 +1,4 @@
-//! Main window: connection sidebar + per-connection content pages.
+//! Main window: Object Explorer sidebar + document tabs.
 
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -7,7 +7,8 @@ use std::rc::Rc;
 use adw::prelude::*;
 use gtk::{gio, glib};
 
-use super::conn_view::ConnView;
+use super::explorer::Explorer;
+use super::tabs::{PodAction, Tabs};
 use super::{Ctx, glib_escape};
 use crate::config::{self, Config};
 use crate::podman::{self, PodState};
@@ -17,8 +18,8 @@ pub struct Window {
     pub window: adw::ApplicationWindow,
     split: adw::NavigationSplitView,
     toasts: adw::ToastOverlay,
-    list: gtk::ListBox,
-    empty_page: adw::NavigationPage,
+    pub explorer: Rc<Explorer>,
+    pub tabs: Rc<Tabs>,
     state: RefCell<State>,
     css_user: gtk::CssProvider,
 }
@@ -26,9 +27,9 @@ pub struct Window {
 #[derive(Default)]
 struct State {
     cfg: Option<Config>,
-    views: HashMap<String, Rc<ConnView>>,
-    dots: HashMap<String, gtk::Label>,
-    pods: HashMap<String, PodState>,
+    ctxs: Vec<Rc<Ctx>>,
+    /// Last state per connection, to notice a pod coming up.
+    conn_states: HashMap<String, PodState>,
     poll: Option<glib::SourceId>,
 }
 
@@ -36,65 +37,118 @@ impl Window {
     pub fn new(app: &adw::Application) -> Rc<Self> {
         let toasts = adw::ToastOverlay::new();
 
+        // Pod start/stop needs the window (for the refresh afterwards), which
+        // does not exist yet: route it through a cell filled in below.
+        let pod_target: Rc<RefCell<std::rc::Weak<Window>>> = Rc::default();
+        let pod_action: PodAction = {
+            let target = pod_target.clone();
+            Rc::new(move |ctx, action| {
+                if let Some(w) = target.borrow().upgrade() {
+                    w.pod_action(ctx, action);
+                }
+            })
+        };
+        let tabs = Tabs::new(pod_action.clone());
+        let explorer = Explorer::new(tabs.clone(), pod_action);
+
         // ── sidebar ──
         let menu = gio::Menu::new();
         menu.append(Some("Muat ulang konfigurasi"), Some("win.reload"));
         menu.append(Some("Edit config.toml"), Some("win.edit-config"));
         menu.append(Some("Buka folder konfigurasi"), Some("win.open-config-dir"));
+        menu.append(Some("Pintasan keyboard"), Some("win.shortcuts"));
         menu.append(Some("Tentang DB Deck"), Some("win.about"));
         let menu_button = gtk::MenuButton::builder()
             .icon_name("open-menu-symbolic")
             .menu_model(&menu)
+            .tooltip_text("Menu")
             .build();
-        menu_button.set_tooltip_text(Some("Menu"));
-        let side_header = adw::HeaderBar::new();
+        let side_header = adw::HeaderBar::builder()
+            .title_widget(&adw::WindowTitle::new("DB Deck", "Object Explorer"))
+            .build();
         side_header.pack_end(&menu_button);
         let refresh = super::icon_button("view-refresh-symbolic", "Cek status pod");
         side_header.pack_start(&refresh);
-
-        let list = gtk::ListBox::new();
-        list.add_css_class("navigation-sidebar");
-        list.set_selection_mode(gtk::SelectionMode::Single);
         let side_toolbar = adw::ToolbarView::new();
         side_toolbar.add_top_bar(&side_header);
-        side_toolbar.set_content(Some(
-            &gtk::ScrolledWindow::builder()
-                .child(&list)
-                .vexpand(true)
-                .build(),
-        ));
+        side_toolbar.set_content(Some(&explorer.widget));
         let sidebar = adw::NavigationPage::builder()
-            .title("DB Deck")
+            .title("Object Explorer")
             .child(&side_toolbar)
             .build();
 
-        // ── empty content ──
+        // ── content: tabs ──
         let status = adw::StatusPage::builder()
             .icon_name("drive-harddisk-symbolic")
-            .title("Pilih koneksi")
-            .description("Koneksi diatur di ~/.config/dbdeck/config.toml")
+            .title("Belum ada tab")
+            .description(
+                "Klik dua kali tabel di Object Explorer, klik kanan untuk menu objek,\n\
+                 atau tekan Ctrl+N untuk query baru.",
+            )
             .build();
-        let empty_toolbar = adw::ToolbarView::new();
-        empty_toolbar.add_top_bar(&adw::HeaderBar::new());
-        empty_toolbar.set_content(Some(&status));
-        let empty_page = adw::NavigationPage::builder()
+        let stack = gtk::Stack::new();
+        stack.add_named(&status, Some("empty"));
+        stack.add_named(&tabs.view, Some("tabs"));
+        let title = adw::WindowTitle::new("DB Deck", "");
+        let header = adw::HeaderBar::builder().title_widget(&title).build();
+        let new_query = super::icon_button("tab-new-symbolic", "Query baru (Ctrl+N)");
+        new_query.set_action_name(Some("win.new-query"));
+        header.pack_start(&new_query);
+        let tab_bar = adw::TabBar::builder()
+            .view(&tabs.view)
+            .autohide(false)
+            .build();
+        let content_toolbar = adw::ToolbarView::new();
+        content_toolbar.add_top_bar(&header);
+        content_toolbar.add_top_bar(&tab_bar);
+        content_toolbar.set_content(Some(&stack));
+        let content = adw::NavigationPage::builder()
             .title("DB Deck")
-            .child(&empty_toolbar)
+            .child(&content_toolbar)
             .build();
+
+        {
+            let (stack, tab_bar, title, tabs_w) = (
+                stack.clone(),
+                tab_bar.clone(),
+                title.clone(),
+                Rc::downgrade(&tabs),
+            );
+            let update = move |view: &adw::TabView| {
+                let empty = view.n_pages() == 0;
+                stack.set_visible_child_name(if empty { "empty" } else { "tabs" });
+                tab_bar.set_visible(!empty);
+                // Deferred: the tab is registered right after the view signals the new page.
+                let (title, tabs_w) = (title.clone(), tabs_w.clone());
+                glib::idle_add_local_once(move || {
+                    let sub = tabs_w
+                        .upgrade()
+                        .and_then(|t| t.current_ctx())
+                        .map(|c| format!("{} · {}", c.conn.name, c.conn.address()))
+                        .unwrap_or_default();
+                    title.set_subtitle(&glib_escape(&sub));
+                });
+            };
+            update(&tabs.view);
+            let u = update.clone();
+            tabs.view.connect_n_pages_notify(move |v| u(v));
+            tabs.view.connect_selected_page_notify(move |v| update(v));
+        }
 
         let split = adw::NavigationSplitView::builder()
             .sidebar(&sidebar)
-            .content(&empty_page)
-            .min_sidebar_width(220.0)
-            .max_sidebar_width(300.0)
+            .content(&content)
+            .min_sidebar_width(260.0)
+            .max_sidebar_width(420.0)
+            .sidebar_width_fraction(0.28)
             .build();
         toasts.set_child(Some(&split));
 
         let window = adw::ApplicationWindow::builder()
             .application(app)
             .title("DB Deck")
-            .default_width(1240)
-            .default_height(800)
+            .default_width(1280)
+            .default_height(820)
             .width_request(360)
             .height_request(400)
             .content(&toasts)
@@ -120,21 +174,26 @@ impl Window {
             window,
             split,
             toasts,
-            list,
-            empty_page,
+            explorer,
+            tabs,
             state: RefCell::new(State::default()),
             css_user,
         });
+        pod_target.replace(Rc::downgrade(&this));
+
+        // On narrow windows, opening a tab shows the content page.
+        {
+            let split = this.split.clone();
+            this.tabs.view.connect_selected_page_notify(move |v| {
+                if v.selected_page().is_some() && split.is_collapsed() {
+                    split.set_show_content(true);
+                }
+            });
+        }
 
         this.install_actions();
         let t = this.clone();
         refresh.connect_clicked(move |_| t.poll_pods());
-        let t = this.clone();
-        this.list.connect_row_selected(move |_, row| {
-            if let Some(row) = row {
-                t.show_connection(&row.widget_name());
-            }
-        });
         this.load_config();
         this
     }
@@ -159,9 +218,38 @@ impl Window {
         );
         let t = self.clone();
         add("about", Box::new(move || t.about()));
+        let t = self.clone();
+        add("shortcuts", Box::new(move || t.shortcuts()));
+        let t = self.clone();
+        add("new-query", Box::new(move || t.new_query()));
+        let t = self.clone();
+        add("close-tab", Box::new(move || t.tabs.close_current()));
         if let Some(app) = self.window.application() {
-            app.set_accels_for_action("win.reload", &["<Ctrl>r", "F5"]);
-            app.set_accels_for_action("window.close", &["<Ctrl>w"]);
+            app.set_accels_for_action("win.reload", &["<Ctrl>r"]);
+            app.set_accels_for_action("win.new-query", &["<Ctrl>n", "<Ctrl>t"]);
+            app.set_accels_for_action("win.close-tab", &["<Ctrl>w"]);
+            app.set_accels_for_action("window.close", &["<Ctrl>q"]);
+        }
+    }
+
+    /// New Query tab for the node selected in the tree, else the current tab's connection.
+    fn new_query(&self) {
+        if let Some(ti) = self.explorer.selected() {
+            let db = ti.ctx.driver.context_of(&ti.node.path);
+            self.tabs.open_query(&ti.ctx, db, "", false, None);
+            return;
+        }
+        let ctx = self
+            .tabs
+            .current_ctx()
+            .or_else(|| self.state.borrow().ctxs.first().cloned());
+        match ctx {
+            Some(ctx) => {
+                self.tabs.open_query(&ctx, None, "", false, None);
+            }
+            None => self
+                .toasts
+                .add_toast(adw::Toast::new("Belum ada koneksi di config.toml")),
         }
     }
 
@@ -193,7 +281,51 @@ impl Window {
         about.present(Some(&self.window));
     }
 
-    /// (Re)load config.toml and the user stylesheet, rebuilding the sidebar.
+    fn shortcuts(&self) {
+        let rows = [
+            (
+                "Ctrl+N / Ctrl+T",
+                "Query baru (koneksi/database yang dipilih)",
+            ),
+            ("Ctrl+Enter / F5", "Jalankan query (atau teks yang dipilih)"),
+            ("Ctrl+W", "Tutup tab"),
+            ("Ctrl+Tab / Ctrl+PgUp/PgDn", "Pindah tab"),
+            (
+                "Enter / klik dua kali",
+                "Buka tabel (Select Top N) atau buka/tutup cabang",
+            ),
+            (
+                "Klik kanan / Menu / Shift+F10",
+                "Menu objek: script, properti, refresh, pod",
+            ),
+            ("F5 di pohon", "Refresh node yang dipilih"),
+            ("Ctrl+R", "Muat ulang config.toml dan style.css"),
+            ("Ctrl+Q", "Keluar"),
+        ];
+        let group = adw::PreferencesGroup::new();
+        for (keys, what) in rows {
+            let row = adw::ActionRow::builder().title(what).build();
+            let k = gtk::Label::new(Some(keys));
+            k.add_css_class("dim-label");
+            row.add_suffix(&k);
+            group.add(&row);
+        }
+        let page = adw::PreferencesPage::new();
+        page.add(&group);
+        let toolbar = adw::ToolbarView::new();
+        toolbar.add_top_bar(&adw::HeaderBar::new());
+        toolbar.set_content(Some(&page));
+        let dialog = adw::Dialog::builder()
+            .title("Pintasan keyboard")
+            .content_width(560)
+            .content_height(520)
+            .child(&toolbar)
+            .build();
+        dialog.present(Some(&self.window));
+    }
+
+    /// (Re)load config.toml and the user stylesheet, rebuilding the tree.
+    /// Open tabs keep working with the connection settings they were opened with.
     pub fn load_config(self: &Rc<Self>) {
         let css_path = config::user_css_path();
         if css_path.exists() {
@@ -203,10 +335,6 @@ impl Window {
         }
 
         let reloading = self.state.borrow().cfg.is_some();
-        let selected = self
-            .list
-            .selected_row()
-            .map(|r| r.widget_name().to_string());
         let (cfg, warnings) = match config::load() {
             Ok(v) => v,
             Err(e) => {
@@ -225,27 +353,21 @@ impl Window {
             self.toasts.add_toast(t);
         }
 
-        // Rebuild the sidebar.
-        while let Some(row) = self.list.row_at_index(0) {
-            self.list.remove(&row);
-        }
+        let ctxs: Vec<Rc<Ctx>> = cfg
+            .connections
+            .iter()
+            .map(|conn| {
+                Rc::new(Ctx {
+                    driver: driver::create(conn, &cfg.ui),
+                    conn: conn.clone(),
+                    ui: cfg.ui.clone(),
+                    toasts: self.toasts.clone(),
+                })
+            })
+            .collect();
+        self.explorer.set_connections(&ctxs);
+
         let mut state = self.state.borrow_mut();
-        state.views.clear();
-        state.dots.clear();
-        for c in &cfg.connections {
-            let row = adw::ActionRow::builder()
-                .title(glib_escape(&c.name))
-                .subtitle(glib_escape(&format!("{} · {}", c.kind, c.address())))
-                .name(&c.id)
-                .build();
-            row.add_prefix(&gtk::Image::from_icon_name(&c.icon_name()));
-            let dot = gtk::Label::new(Some("●"));
-            dot.add_css_class("status-dot");
-            dot.set_visible(c.pod.is_some());
-            row.add_suffix(&dot);
-            self.list.append(&row);
-            state.dots.insert(c.id.clone(), dot);
-        }
         if let Some(id) = state.poll.take() {
             id.remove();
         }
@@ -260,16 +382,10 @@ impl Window {
                 glib::ControlFlow::Continue
             },
         ));
-        state.pods.clear();
+        state.ctxs = ctxs;
         state.cfg = Some(cfg);
         drop(state);
 
-        self.split.set_content(Some(&self.empty_page));
-        if let Some(id) = selected {
-            self.select(&id);
-        } else if self.split.is_collapsed() {
-            self.split.set_show_content(false);
-        }
         self.poll_pods();
         if reloading && warnings.is_empty() {
             self.toasts
@@ -277,86 +393,39 @@ impl Window {
         }
     }
 
-    /// Select a connection by id (debug autopilot).
-    #[cfg(debug_assertions)]
-    pub fn open(&self, id: &str) {
-        self.select(id);
-    }
-
-    /// Run text in the selected connection's Query tab (debug autopilot).
-    #[cfg(debug_assertions)]
-    pub fn run_query(&self, text: &str) {
-        let Some(id) = self
-            .list
-            .selected_row()
-            .map(|r| r.widget_name().to_string())
-        else {
+    /// `podman pod <action>` for a connection, shared by the tree menu, banners and Maintenance.
+    fn pod_action(self: &Rc<Self>, ctx: Rc<Ctx>, action: &'static str) {
+        let Some(pod) = ctx.conn.pod.clone() else {
+            ctx.toast("Koneksi ini tidak punya `pod` di config.toml");
             return;
         };
-        if let Some(v) = self.state.borrow().views.get(&id) {
-            v.run_query(text);
-        }
-    }
-
-    fn select(&self, id: &str) {
-        let mut i = 0;
-        while let Some(row) = self.list.row_at_index(i) {
-            if row.widget_name() == id {
-                self.list.select_row(Some(&row));
-                return;
-            }
-            i += 1;
-        }
-    }
-
-    fn show_connection(self: &Rc<Self>, id: &str) {
-        let view = {
-            let mut state = self.state.borrow_mut();
-            if let Some(v) = state.views.get(id) {
-                v.clone()
-            } else {
-                let Some(cfg) = &state.cfg else { return };
-                let Some(conn) = cfg.connections.iter().find(|c| c.id == id).cloned() else {
-                    return;
-                };
-                let ctx = Rc::new(Ctx {
-                    driver: driver::create(&conn, &cfg.ui),
-                    conn,
-                    ui: cfg.ui.clone(),
-                    toasts: self.toasts.clone(),
-                });
-                let weak = Rc::downgrade(self);
-                let view = ConnView::new(
-                    ctx,
-                    Rc::new(move || {
-                        if let Some(t) = weak.upgrade() {
-                            t.poll_pods();
-                        }
-                    }),
-                );
-                if let Some(s) = state
-                    .cfg
-                    .as_ref()
-                    .and_then(|c| c.connections.iter().find(|c| c.id == id))
-                    && let Some(pod) = &s.pod
-                    && let Some(st) = state.pods.get(pod)
-                {
-                    view.set_pod_state(*st);
+        let driver = ctx.driver.clone();
+        ctx.toast(format!("podman pod {action} {pod}…"));
+        let weak = Rc::downgrade(self);
+        runtime::spawn(
+            async move {
+                let r = podman::pod_action(pod, action).await;
+                // Old connections are dead after a stop/restart.
+                driver.disconnect().await;
+                r
+            },
+            move |r| {
+                match r {
+                    Ok(()) => ctx.toast(format!("Pod {}: {action} selesai", ctx.conn.name)),
+                    Err(e) => ctx.error(&e),
                 }
-                state.views.insert(id.to_string(), view.clone());
-                view
-            }
-        };
-        self.split.set_content(Some(&view.page));
-        self.split.set_show_content(true);
+                if let Some(t) = weak.upgrade() {
+                    t.poll_pods();
+                }
+            },
+        );
     }
 
-    /// Ask podman for pod states and update dots and pages.
+    /// Ask podman for pod states and update the tree dots, tab banners and Maintenance tabs.
     pub fn poll_pods(self: &Rc<Self>) {
         let weak = Rc::downgrade(self);
         runtime::spawn(podman::pod_states(), move |res| {
             let Some(t) = weak.upgrade() else { return };
-            let mut state = t.state.borrow_mut();
             let pods = match res {
                 Ok(p) => p,
                 Err(e) => {
@@ -365,26 +434,28 @@ impl Window {
                 }
             };
             let failed = pods.is_empty();
-            let Some(cfg) = state.cfg.clone() else { return };
-            for c in &cfg.connections {
-                let Some(pod) = &c.pod else { continue };
+            let ctxs = t.state.borrow().ctxs.clone();
+            for ctx in &ctxs {
+                let Some(pod) = &ctx.conn.pod else { continue };
                 let st = pods.get(pod).copied().unwrap_or(if failed {
                     PodState::Unknown
                 } else {
                     PodState::Missing
                 });
-                if let Some(dot) = state.dots.get(&c.id) {
-                    for cls in ["running", "degraded", "stopped", "missing"] {
-                        dot.remove_css_class(cls);
-                    }
-                    dot.add_css_class(st.css_class());
-                    dot.set_tooltip_text(Some(&format!("Pod {pod}: {}", st.label())));
-                }
-                if let Some(v) = state.views.get(&c.id) {
-                    v.set_pod_state(st);
+                t.explorer.set_pod_state(&ctx.conn.id, pod, st);
+                t.tabs.set_pod_state(&ctx.conn.id, st);
+                let old = t
+                    .state
+                    .borrow_mut()
+                    .conn_states
+                    .insert(ctx.conn.id.clone(), st);
+                if old.is_some_and(|o| !o.is_up()) && st.is_up() {
+                    ctx.toast(format!(
+                        "{} berjalan — server mungkin butuh beberapa detik untuk siap",
+                        ctx.conn.name
+                    ));
                 }
             }
-            state.pods = pods;
         });
     }
 }

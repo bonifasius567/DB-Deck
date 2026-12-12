@@ -5,8 +5,7 @@ use std::rc::Rc;
 use adw::prelude::*;
 use gtk::glib;
 
-use super::query::QueryPage;
-use super::{Ctx, glib_escape};
+use super::{Ctx, OpenQuery, glib_escape};
 use crate::model::{ActionKind, ActionSpec};
 use crate::podman::PodState;
 use crate::runtime;
@@ -18,11 +17,13 @@ pub struct MaintenancePage {
     version_row: adw::ActionRow,
 }
 
+/// Database the actions run in (the Maintenance tab's context field).
+type DbField = Rc<dyn Fn() -> Option<String>>;
+
 impl MaintenancePage {
     pub fn new(
         ctx: Rc<Ctx>,
-        query: Rc<QueryPage>,
-        open_query: Rc<dyn Fn()>,
+        open_query: OpenQuery,
         pod_action: Rc<dyn Fn(&'static str)>,
     ) -> Rc<Self> {
         let widget = adw::PreferencesPage::new();
@@ -65,6 +66,22 @@ impl MaintenancePage {
             pod_row.add_suffix(&buttons);
             server.add(&pod_row);
         }
+        // Context for actions that run through the driver.
+        let db_field: DbField = match ctx.driver.context_label() {
+            Some(label) => {
+                let entry = adw::EntryRow::builder()
+                    .title(format!("{label} untuk aksi"))
+                    .text(ctx.conn.database.clone().unwrap_or_default())
+                    .build();
+                entry.add_prefix(&gtk::Image::from_icon_name("drive-harddisk-symbolic"));
+                server.add(&entry);
+                Rc::new(move || {
+                    let t = entry.text().trim().to_string();
+                    (!t.is_empty()).then_some(t)
+                })
+            }
+            None => Rc::new(|| None),
+        };
         widget.add(&server);
 
         // ── actions ──
@@ -81,7 +98,7 @@ impl MaintenancePage {
                 )
                 .build();
             for spec in builtin {
-                group.add(&action_row(&ctx, spec, &query, &open_query));
+                group.add(&action_row(&ctx, spec, &db_field, &open_query));
             }
             widget.add(&group);
         }
@@ -98,7 +115,7 @@ impl MaintenancePage {
             custom.add(&row);
         }
         for spec in ctx.conn.actions.clone() {
-            custom.add(&action_row(&ctx, spec, &query, &open_query));
+            custom.add(&action_row(&ctx, spec, &db_field, &open_query));
         }
         widget.add(&custom);
 
@@ -144,8 +161,8 @@ fn row_button(label: &str, danger: bool) -> gtk::Button {
 fn action_row(
     ctx: &Rc<Ctx>,
     spec: ActionSpec,
-    query: &Rc<QueryPage>,
-    open_query: &Rc<dyn Fn()>,
+    db_field: &DbField,
+    open_query: &OpenQuery,
 ) -> adw::ActionRow {
     let subtitle = if spec.description.is_empty() {
         spec.command.clone()
@@ -172,18 +189,18 @@ fn action_row(
     row.add_suffix(&button);
     row.set_activatable_widget(Some(&button));
 
-    let (ctx, query, open_query) = (ctx.clone(), query.clone(), open_query.clone());
+    let (ctx, db_field, open_query) = (ctx.clone(), db_field.clone(), open_query.clone());
     button.connect_clicked(move |b| {
         b.set_sensitive(false);
-        let (ctx, spec, query, open_query, b) = (
+        let (ctx, spec, db, open_query, b) = (
             ctx.clone(),
             spec.clone(),
-            query.clone(),
+            db_field(),
             open_query.clone(),
             b.clone(),
         );
         glib::spawn_future_local(async move {
-            super::actions::run(ctx, spec, query, open_query).await;
+            super::actions::run(ctx, spec, db, open_query).await;
             b.set_sensitive(true);
         });
     });

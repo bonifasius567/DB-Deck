@@ -8,7 +8,7 @@ use tokio::sync::Mutex;
 
 use super::{Driver, pick_db, with_timeout};
 use crate::config::Connection;
-use crate::model::{ActionSpec, Node, Preview, QueryResult};
+use crate::model::{ActionSpec, Node, NodeKind, Preview, PropSection, QueryResult, ScriptKind};
 
 /// Keys listed per database in the browser.
 const SCAN_MAX: usize = 1000;
@@ -235,7 +235,7 @@ impl Driver for Redis {
         vec![
             ActionSpec::query("Info server", "INFO (semua bagian)", "INFO"),
             ActionSpec::query("Pemakaian memori", "INFO memory", "INFO memory"),
-            ActionSpec::query("Jumlah key", "DBSIZE pada DB aktif", "DBSIZE").toast(),
+            ActionSpec::query("Jumlah key", "DBSIZE pada DB yang dipilih", "DBSIZE").toast(),
             ActionSpec::query("Klien terhubung", "CLIENT LIST", "CLIENT LIST"),
             ActionSpec::query("Slow log", "SLOWLOG GET 50", "SLOWLOG GET 50"),
             ActionSpec::query(
@@ -293,7 +293,7 @@ impl Driver for Redis {
                     .map(|i: u32| {
                         let name = format!("db{i}");
                         let keys = counts.get(&name).cloned().unwrap_or_else(|| "0".into());
-                        Node::new(path, name, "drive-harddisk-symbolic", true)
+                        Node::new(path, name, NodeKind::Database, true)
                             .detail(format!("{keys} key"))
                     })
                     .collect()
@@ -338,7 +338,7 @@ impl Driver for Redis {
                 };
                 keys.into_iter()
                     .zip(types.into_iter().chain(std::iter::repeat(String::new())))
-                    .map(|(k, t)| Node::new(path, k, "text-x-generic-symbolic", false).detail(t))
+                    .map(|(k, t)| Node::new(path, k, NodeKind::Key, false).detail(t))
                     .collect()
             }
             _ => Vec::new(),
@@ -361,6 +361,101 @@ impl Driver for Redis {
             }),
             _ => None,
         }
+    }
+
+    fn context_of(&self, path: &[String]) -> Option<String> {
+        path.first()
+            .map(|db| db.trim_start_matches("db").to_string())
+    }
+
+    fn scripts(&self, path: &[String]) -> Vec<ScriptKind> {
+        match path {
+            [_, _] => vec![ScriptKind::Select, ScriptKind::Drop],
+            _ => Vec::new(),
+        }
+    }
+
+    async fn script(&self, path: &[String], kind: ScriptKind) -> Result<Preview> {
+        let ([db, key], ScriptKind::Select | ScriptKind::Drop) = (path, kind) else {
+            bail!("script {} tidak tersedia untuk objek ini", kind.label())
+        };
+        let k = shell_words::quote(key);
+        Ok(Preview {
+            database: Some(db.trim_start_matches("db").to_string()),
+            text: if kind == ScriptKind::Drop {
+                format!("DEL {k}")
+            } else {
+                format!("TYPE {k}\nTTL {k}\n#read {k}")
+            },
+        })
+    }
+
+    async fn properties(&self, path: &[String]) -> Result<Vec<PropSection>> {
+        let s = |v: &str| v.to_string();
+        Ok(match path {
+            [] => {
+                // One section per "# Name" block of INFO.
+                let info = text(&self.cmd(0, &[s("INFO")]).await?);
+                let mut out: Vec<PropSection> = Vec::new();
+                for line in info.lines().map(str::trim).filter(|l| !l.is_empty()) {
+                    if let Some(title) = line.strip_prefix("# ") {
+                        out.push(PropSection::rows(title, Vec::new()));
+                    } else if let (Some((k, v)), Some(sec)) = (line.split_once(':'), out.last_mut())
+                    {
+                        sec.rows.push((k.to_string(), v.to_string()));
+                    }
+                }
+                out.retain(|s| !s.rows.is_empty());
+                out
+            }
+            [db] => {
+                let idx = self.db_index(Some(db))?;
+                let size = text(&self.cmd(idx, &[s("DBSIZE")]).await?);
+                vec![PropSection::rows(
+                    "Umum",
+                    vec![("Database".into(), db.clone()), ("Jumlah key".into(), size)],
+                )]
+            }
+            [db, key] => {
+                let idx = self.db_index(Some(db))?;
+                let ty = text(&self.cmd(idx, &[s("TYPE"), key.clone()]).await?);
+                let len_cmd = match ty.as_str() {
+                    "string" => Some("STRLEN"),
+                    "hash" => Some("HLEN"),
+                    "list" => Some("LLEN"),
+                    "set" => Some("SCARD"),
+                    "zset" => Some("ZCARD"),
+                    "stream" => Some("XLEN"),
+                    _ => None,
+                };
+                let mut rows = vec![
+                    ("Key".to_string(), key.clone()),
+                    ("Tipe".into(), ty.clone()),
+                ];
+                let probes: Vec<(&str, Vec<String>)> = [
+                    ("TTL (detik)", vec![s("TTL"), key.clone()]),
+                    ("Encoding", vec![s("OBJECT"), s("ENCODING"), key.clone()]),
+                    (
+                        "Idle (detik)",
+                        vec![s("OBJECT"), s("IDLETIME"), key.clone()],
+                    ),
+                    ("Memori (byte)", vec![s("MEMORY"), s("USAGE"), key.clone()]),
+                ]
+                .into_iter()
+                .chain(len_cmd.map(|c| ("Panjang", vec![s(c), key.clone()])))
+                .collect();
+                for (label, args) in probes {
+                    // Some commands may be disabled (e.g. MEMORY on managed servers).
+                    let v = match self.cmd(idx, &args).await {
+                        Ok(v) => text(&v),
+                        Err(e) => format!("({e})"),
+                    };
+                    rows.push((label.to_string(), v));
+                }
+                vec![PropSection::rows("Key", rows)]
+            }
+            _ => bail!("tidak ada properti untuk objek ini"),
+        })
     }
 
     async fn execute(&self, database: Option<&str>, input: &str) -> Result<QueryResult> {
@@ -459,6 +554,31 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(r.rows[0][0], "hello");
-        d.execute(Some("15"), "DEL dbdeck:test").await.unwrap();
+        let key = ["db15".to_string(), "dbdeck:test".to_string()];
+        let props = d.properties(&key).await.unwrap();
+        assert!(
+            props[0]
+                .rows
+                .iter()
+                .any(|(k, v)| k == "Tipe" && v == "string")
+        );
+        assert!(
+            props[0]
+                .rows
+                .iter()
+                .any(|(k, v)| k == "Panjang" && v == "5")
+        );
+        assert!(
+            d.properties(&[])
+                .await
+                .unwrap()
+                .iter()
+                .any(|s| s.title == "Server")
+        );
+        let del = d.script(&key, ScriptKind::Drop).await.unwrap();
+        assert_eq!(del.database.as_deref(), Some("15"));
+        d.execute(del.database.as_deref(), &del.text).await.unwrap();
+        let r = d.execute(Some("15"), "EXISTS dbdeck:test").await.unwrap();
+        assert_eq!(r.rows[0][0], "0");
     }
 }
