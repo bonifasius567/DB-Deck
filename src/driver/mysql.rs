@@ -11,12 +11,12 @@ use std::time::Duration;
 use anyhow::{Context, Result, bail};
 use async_trait::async_trait;
 use mysql_async::prelude::Queryable;
-use mysql_async::{Conn, Opts, OptsBuilder, Pool, Row, Value};
+use mysql_async::{Conn, Opts, OptsBuilder, Pool, Row, SslOpts, Value};
 use tokio::sync::Mutex;
 
 use super::{Dialect, DmlColumn, Driver, dml, pick_db, with_timeout};
 use crate::completion::{Candidate, Kind, Syntax};
-use crate::config::Connection;
+use crate::config::{Connection, TlsMode};
 use crate::model::{
     ActionSpec, Node, NodeKind, Preview, PropSection, QueryResult, ScriptKind, pairs,
 };
@@ -38,7 +38,16 @@ impl MySql {
             .user(Some(c.user.clone().unwrap_or_else(|| "root".into())))
             .pass(c.password.clone().filter(|p| !p.is_empty()))
             .prefer_socket(false)
-            .conn_ttl(Some(Duration::from_secs(300)));
+            .conn_ttl(Some(Duration::from_secs(300)))
+            .ssl_opts(match c.tls_mode() {
+                TlsMode::Off | TlsMode::Auto => None,
+                TlsMode::Verify => Some(SslOpts::default()),
+                TlsMode::Insecure => Some(
+                    SslOpts::default()
+                        .with_danger_accept_invalid_certs(true)
+                        .with_danger_skip_domain_validation(true),
+                ),
+            });
         Self {
             opts: opts.into(),
             default_db: c.database.clone().unwrap_or_default().trim().to_string(),

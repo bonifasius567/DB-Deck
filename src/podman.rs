@@ -139,14 +139,25 @@ impl CommandOutput {
     }
 }
 
-/// `podman exec <container> sh -c <script>`.
-pub async fn exec(container: String, script: String) -> Result<CommandOutput> {
-    run(Command::new("podman").args(["exec", &container, "sh", "-c", &script])).await
+/// `podman exec -e NAME... <container> sh -c <script>`. `env` values reach the
+/// container through podman's environment, never its command line.
+pub async fn exec(
+    container: String,
+    script: String,
+    env: Vec<(&'static str, String)>,
+) -> Result<CommandOutput> {
+    let mut cmd = Command::new("podman");
+    cmd.arg("exec");
+    for (name, value) in &env {
+        cmd.args(["-e", name]);
+        cmd.env(name, value);
+    }
+    run(cmd.args([&container, "sh", "-c", &script])).await
 }
 
-/// `sh -c <script>` on the host.
-pub async fn host(script: String) -> Result<CommandOutput> {
-    run(Command::new("sh").args(["-c", &script])).await
+/// `sh -c <script>` on the host, with `env` added to its environment.
+pub async fn host(script: String, env: Vec<(&'static str, String)>) -> Result<CommandOutput> {
+    run(Command::new("sh").args(["-c", &script]).envs(env)).await
 }
 
 async fn run(cmd: &mut Command) -> Result<CommandOutput> {
@@ -199,7 +210,7 @@ pub async fn exec_io(
     });
     cmd.stdout(match &tmp {
         Some(t) => Stdio::from(
-            std::fs::File::create(t)
+            crate::fsutil::create_private(t)
                 .map_err(|e| anyhow::anyhow!("creating {}: {e}", t.display()))?,
         ),
         None => Stdio::piped(),
@@ -245,6 +256,7 @@ pub async fn copy_out(container: &str, path: &str, dest: &std::path::Path) -> Re
     if !out.status.success() {
         bail!("podman cp: {}", String::from_utf8_lossy(&out.stderr).trim());
     }
+    crate::fsutil::restrict(dest)?;
     Ok(())
 }
 

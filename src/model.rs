@@ -348,6 +348,10 @@ pub struct ActionSpec {
     /// File extension suggested when `output = "save"` (e.g. "sql").
     #[serde(default)]
     pub extension: Option<String>,
+    /// `command` as written in config.toml, before `${VAR}` interpolation:
+    /// what confirmation dialogs show, so secret values never appear on screen.
+    #[serde(skip)]
+    pub written_command: String,
 }
 
 impl ActionSpec {
@@ -361,6 +365,7 @@ impl ActionSpec {
             danger: false,
             output: OutputMode::Show,
             extension: None,
+            written_command: command.into(),
         }
     }
 

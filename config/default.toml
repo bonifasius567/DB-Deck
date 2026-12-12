@@ -4,7 +4,13 @@
 # Edit the file in ~/.config/dbdeck/, then choose "Reload Configuration" in the app menu.
 #
 # String values may use ${VAR_NAME}: read from env_file first, then from the environment.
-# Do not write passwords here directly if you plan to share this file.
+#
+# Connection settings are stored encrypted (enc:v1:...). The key is kept in the desktop
+# keyring. You may type a value in plain text here (e.g. host = "db.example.com"): DB Deck
+# encrypts it the next time it loads this file. [[connection.action]] stays readable.
+#
+# tls = "auto" | "verify" | "insecure" | "off"   encryption of the connection to the server.
+#   auto (default): off for localhost, verify (encrypted, certificate checked) for other hosts.
 #
 # Optional per connection: icon = "some-icon-symbolic", builtin_actions = false (hide the built-in actions),
 # options = { ... } (driver-specific options: auth_source for MongoDB, brokers = [..] for Kafka).
@@ -21,6 +27,10 @@
 #       danger = true   -> ask for confirmation first
 #       extension       -> suggested file extension for output = "save"
 #       {{name}} in command -> asked for when the action runs
+#   exec/host commands get the connection's credentials in the environment, so no password
+#   is ever on a command line: $DBDECK_USER, $DBDECK_PASSWORD, $DBDECK_HOST, $DBDECK_PORT,
+#   $DBDECK_DATABASE, and PGPASSWORD / MYSQL_PWD / SQLCMDPASSWORD / REDISCLI_AUTH per kind.
+#   Do not write ${..._PASSWORD} into a command: it would be visible to other processes.
 
 env_file = "~/Documents/local-db/.env"
 
@@ -46,7 +56,7 @@ container = "postgres-server"
 label = "Back up all databases"
 description = "pg_dumpall inside the container, saved to a .sql file"
 type = "exec"
-command = "pg_dumpall -U ${POSTGRES_USER}"
+command = 'pg_dumpall -U "$DBDECK_USER"'
 output = "save"
 extension = "sql"
 
@@ -54,7 +64,7 @@ extension = "sql"
 label = "Back up one database"
 description = "pg_dump {{database}} to a .sql file"
 type = "exec"
-command = "pg_dump -U ${POSTGRES_USER} {{database}}"
+command = 'pg_dump -U "$DBDECK_USER" {{database}}'
 output = "save"
 extension = "sql"
 
@@ -95,7 +105,8 @@ options = { auth_source = "admin" }
 label = "Backup (mongodump --archive)"
 description = "mongodump of every database into one archive file"
 type = "exec"
-command = "mongodump --quiet --archive -u ${MONGO_USER} -p ${MONGO_PASSWORD} --authenticationDatabase admin"
+# The password is read from stdin (printf is a shell builtin), not passed with -p.
+command = 'printf "%s\n" "$DBDECK_PASSWORD" | mongodump --quiet --archive -u "$DBDECK_USER" --authenticationDatabase admin'
 output = "save"
 extension = "archive"
 

@@ -206,15 +206,20 @@ fn ms_lit(s: &str) -> String {
     format!("N'{}'", s.replace('\'', "''"))
 }
 
-/// Shell script for mongodump/mongorestore. Credentials and names come from
-/// the environment, so nothing needs quoting and no secret is on a command line.
-fn mongo_auth(conn: &Connection) -> (&'static str, Vec<(&'static str, String)>) {
+/// Shell code and environment for mongodump/mongorestore authentication.
+/// Names come from the environment, so nothing needs quoting. The password goes
+/// into an owner-only `--config` file inside the container (written by the
+/// shell's `printf` builtin, removed on exit): `-p <password>` would put it on
+/// mongodump's command line, readable by every process on the computer.
+/// Returns (setup to run first, options for the tool, environment).
+fn mongo_auth(conn: &Connection) -> (&'static str, &'static str, Vec<(&'static str, String)>) {
     match conn.user.as_deref().filter(|u| !u.is_empty()) {
         Some(u) => (
-            r#" -u "$DBDECK_USER" -p "$DBDECK_PASSWORD" --authenticationDatabase "$DBDECK_AUTHDB""#,
+            r#"umask 077; cfg=$(mktemp) || exit 1; trap 'rm -f "$cfg"' EXIT; printf '%s\n' "$DBDECK_MONGO_CONFIG" > "$cfg"; "#,
+            r#" -u "$DBDECK_USER" --config "$cfg" --authenticationDatabase "$DBDECK_AUTHDB""#,
             vec![
                 ("DBDECK_USER", u.to_string()),
-                ("DBDECK_PASSWORD", password(conn)),
+                ("DBDECK_MONGO_CONFIG", mongo_config(&password(conn))),
                 (
                     "DBDECK_AUTHDB",
                     conn.option_str("auth_source")
@@ -222,8 +227,17 @@ fn mongo_auth(conn: &Connection) -> (&'static str, Vec<(&'static str, String)>) 
                 ),
             ],
         ),
-        None => ("", Vec::new()),
+        None => ("", "", Vec::new()),
     }
+}
+
+/// A mongo tools `--config` YAML file holding the password. A JSON string is a
+/// valid YAML scalar, so any character is quoted correctly.
+fn mongo_config(password: &str) -> String {
+    format!(
+        "password: {}",
+        serde_json::to_string(password).expect("a string serializes")
+    )
 }
 
 /// Write database `db` to `dest` in `format`. Returns a short summary.
@@ -276,13 +290,15 @@ pub async fn export(
         }
         Format::MsSql => {
             let script = driver.script_database(db).await?;
-            std::fs::write(dest, script).with_context(|| format!("writing {}", dest.display()))?;
+            crate::fsutil::write_private(dest, script)
+                .with_context(|| format!("writing {}", dest.display()))?;
         }
         Format::MongoArchive => {
-            let (auth, mut env) = mongo_auth(conn);
+            let (setup, auth, mut env) = mongo_auth(conn);
             env.push(("DBDECK_DB", db.to_string()));
+            // No `exec`: the shell stays to remove the config file.
             let script =
-                format!(r#"exec mongodump --quiet --archive --gzip --db "$DBDECK_DB"{auth}"#);
+                format!(r#"{setup}mongodump --quiet --archive --gzip --db "$DBDECK_DB"{auth}"#);
             let env: Vec<(&str, &str)> = env.iter().map(|(k, v)| (*k, v.as_str())).collect();
             podman::exec_io(c, None, &["sh", "-c", &script], &env, None, Some(dest)).await?;
         }
@@ -336,7 +352,8 @@ async fn export_sqlite(driver: &dyn Driver, schema: &str, format: Format, dest: 
         }
         Format::LiteSql => {
             let script = driver.script_database(schema).await?;
-            std::fs::write(&tmp, script).with_context(|| format!("writing {}", tmp.display()))
+            crate::fsutil::write_private(&tmp, script)
+                .with_context(|| format!("writing {}", tmp.display()))
         }
         other => bail!("{} is not for SQLite connections", other.label()),
     };
@@ -344,6 +361,8 @@ async fn export_sqlite(driver: &dyn Driver, schema: &str, format: Format, dest: 
         let _ = std::fs::remove_file(&tmp);
         return Err(e);
     }
+    // `VACUUM INTO` creates the file with the umask's permissions.
+    crate::fsutil::restrict(&tmp)?;
     std::fs::rename(&tmp, dest).with_context(|| format!("saving {}", dest.display()))
 }
 
@@ -447,11 +466,11 @@ pub async fn import(
                     .execute(Some(target), r#"{"dropDatabase": 1}"#)
                     .await?;
             }
-            let (auth, mut env) = mongo_auth(conn);
+            let (setup, auth, mut env) = mongo_auth(conn);
             env.push(("DBDECK_TARGET", target.to_string()));
             let gzip = if is_gzip(src)? { " --gzip" } else { "" };
             let script = format!(
-                r#"exec mongorestore --quiet --archive{gzip} --nsFrom '$db$.$coll$' --nsTo "$DBDECK_TARGET"'.$coll$'{auth}"#
+                r#"{setup}mongorestore --quiet --archive{gzip} --nsFrom '$db$.$coll$' --nsTo "$DBDECK_TARGET"'.$coll$'{auth}"#
             );
             let env: Vec<(&str, &str)> = env.iter().map(|(k, v)| (*k, v.as_str())).collect();
             podman::exec_io(c, None, &["sh", "-c", &script], &env, Some(src), None).await?;

@@ -1,13 +1,13 @@
 use anyhow::{Context, Result, bail};
 use async_trait::async_trait;
-use tiberius::{AuthMethod, Client, ColumnData, Config, FromSql, Row};
+use tiberius::{AuthMethod, Client, ColumnData, Config, EncryptionLevel, FromSql, Row};
 use tokio::net::TcpStream;
 use tokio::sync::Mutex;
 use tokio_util::compat::{Compat, TokioAsyncWriteCompatExt};
 
 use super::{Dialect, DmlColumn, Driver, dml, pick_db, with_timeout};
 use crate::completion::{Candidate, Kind, Syntax};
-use crate::config::Connection;
+use crate::config::{Connection, TlsMode};
 use crate::model::{
     ActionSpec, Node, NodeKind, Preview, PropSection, QueryResult, ScriptKind, join_key, pairs,
     split_key,
@@ -21,6 +21,7 @@ pub struct SqlServer {
     user: String,
     password: String,
     default_db: String,
+    tls: TlsMode,
     limit: usize,
     client: Mutex<Option<Conn>>,
 }
@@ -37,6 +38,12 @@ impl SqlServer {
                 .clone()
                 .filter(|d| !d.is_empty())
                 .unwrap_or_else(|| "master".into()),
+            // On this computer `auto` keeps encrypting with the container's
+            // self-signed certificate; elsewhere it verifies the certificate.
+            tls: match c.tls {
+                TlsMode::Auto if crate::config::is_local_host(&c.host) => TlsMode::Insecure,
+                _ => c.tls_mode(),
+            },
             limit,
             client: Mutex::new(None),
         }
@@ -49,8 +56,14 @@ impl SqlServer {
         cfg.database(&self.default_db);
         cfg.application_name("dbdeck");
         cfg.authentication(AuthMethod::sql_server(&self.user, &self.password));
-        // Local dev container uses a self-signed certificate.
-        cfg.trust_cert();
+        match self.tls {
+            TlsMode::Off => cfg.encryption(EncryptionLevel::NotSupported),
+            TlsMode::Insecure => {
+                cfg.encryption(EncryptionLevel::Required);
+                cfg.trust_cert();
+            }
+            TlsMode::Verify | TlsMode::Auto => cfg.encryption(EncryptionLevel::Required),
+        }
         with_timeout("SQL Server", async {
             let tcp = TcpStream::connect(cfg.get_addr())
                 .await

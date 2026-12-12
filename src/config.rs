@@ -2,11 +2,14 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, anyhow};
 use serde::Deserialize;
 
+use crate::fsutil;
 use crate::model::ActionSpec;
+use crate::secret::{self, Cipher};
 
 pub const DEFAULT_CONFIG: &str = include_str!("../config/default.toml");
 pub const DEFAULT_CSS: &str = include_str!("../data/style.css");
@@ -71,8 +74,67 @@ pub struct Connection {
     /// Free-form driver options (e.g. `auth_source` for MongoDB).
     #[serde(default)]
     pub options: toml::Table,
+    /// Encryption of the connection to the server.
+    #[serde(default)]
+    pub tls: TlsMode,
     #[serde(rename = "action", default)]
     pub actions: Vec<ActionSpec>,
+}
+
+/// How the connection to the server is encrypted (`tls = "..."`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum TlsMode {
+    /// `off` for this computer (localhost), `verify` for any other host.
+    #[default]
+    Auto,
+    /// Encrypt and check the server certificate against the system's CAs.
+    Verify,
+    /// Encrypt, but accept any certificate (self-signed servers).
+    Insecure,
+    /// No encryption.
+    Off,
+}
+
+impl TlsMode {
+    pub const ALL: [TlsMode; 4] = [Self::Auto, Self::Verify, Self::Insecure, Self::Off];
+
+    /// The value written in config.toml.
+    pub fn key(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Verify => "verify",
+            Self::Insecure => "insecure",
+            Self::Off => "off",
+        }
+    }
+
+    pub fn from_key(key: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|m| m.key() == key.trim())
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Auto => "Automatic (off on this computer, verified elsewhere)",
+            Self::Verify => "Encrypted, certificate verified",
+            Self::Insecure => "Encrypted, any certificate (self-signed)",
+            Self::Off => "Off (not encrypted)",
+        }
+    }
+}
+
+/// `localhost`, a loopback address, or a Unix socket path.
+pub fn is_local_host(host: &str) -> bool {
+    let h = host.trim();
+    let h = h
+        .strip_prefix('[')
+        .and_then(|h| h.strip_suffix(']'))
+        .unwrap_or(h);
+    h.is_empty()
+        || h.starts_with('/')
+        || h.eq_ignore_ascii_case("localhost")
+        || h.parse::<std::net::IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback())
 }
 
 fn default_host() -> String {
@@ -108,6 +170,15 @@ impl Connection {
         .into()
     }
 
+    /// `tls` with `auto` resolved: `off` on this computer, `verify` elsewhere.
+    pub fn tls_mode(&self) -> TlsMode {
+        match self.tls {
+            TlsMode::Auto if is_local_host(&self.host) => TlsMode::Off,
+            TlsMode::Auto => TlsMode::Verify,
+            m => m,
+        }
+    }
+
     pub fn address(&self) -> String {
         if matches!(self.kind.as_str(), "sqlite" | "sqlite3") {
             return self.database.clone().unwrap_or_default();
@@ -135,22 +206,48 @@ pub fn user_css_path() -> PathBuf {
 }
 
 /// Load the user's config, writing the default one first if none exists.
+/// Connection settings still in plain text are encrypted in the file first.
 /// Returns the config plus warnings (e.g. undefined variables).
 pub fn load() -> Result<(Config, Vec<String>)> {
     let path = config_path();
+    fsutil::private_dir(&config_dir())?;
     if !path.exists() {
-        std::fs::create_dir_all(config_dir()).context("creating the configuration folder")?;
-        std::fs::write(&path, DEFAULT_CONFIG).context("writing the default config.toml")?;
+        fsutil::write_private(&path, DEFAULT_CONFIG).context("writing the default config.toml")?;
     }
-    let text =
+    // Files from older versions were readable by everyone.
+    for p in [path.clone(), path.with_extension("toml.bak")] {
+        if p.exists() {
+            fsutil::restrict(&p).with_context(|| format!("restricting {}", p.display()))?;
+        }
+    }
+    let mut text =
         std::fs::read_to_string(&path).with_context(|| format!("reading {}", path.display()))?;
-    parse(&text).with_context(|| format!("di {}", path.display()))
+    let mut warnings = Vec::new();
+    match seal_plain_fields(&text) {
+        // Never write the real file with the unit tests' fixed key.
+        Ok(Some(sealed)) if !secret::using_test_key() => {
+            // The backup gets the sealed text too: the previous one is in clear.
+            replace_config(&path, &sealed, &sealed)?;
+            text = sealed;
+        }
+        Ok(Some(_)) => {}
+        Ok(None) => {}
+        Err(e) => warnings.push(format!(
+            "connection settings in config.toml are not encrypted: {e:#}"
+        )),
+    }
+    let (cfg, more) = parse(&text).with_context(|| format!("in {}", path.display()))?;
+    warnings.extend(more);
+    warnings.extend(secret::warning());
+    Ok((cfg, warnings))
 }
 
 pub fn parse(text: &str) -> Result<(Config, Vec<String>)> {
-    let mut cfg: Config = toml::from_str(text)?;
-    let mut vars = HashMap::new();
     let mut warnings = Vec::new();
+    let mut root: toml::Table = toml::from_str(text)?;
+    unseal_connections(&mut root, &mut warnings);
+    let mut cfg: Config = toml::Value::Table(root).try_into()?;
+    let mut vars = HashMap::new();
     if let Some(file) = &cfg.env_file {
         let path = expand_home(file);
         match dotenvy::from_path_iter(&path) {
@@ -180,6 +277,7 @@ pub fn parse(text: &str) -> Result<(Config, Vec<String>)> {
             *v = env.apply(v);
         }
         for a in &mut c.actions {
+            a.written_command = a.command.clone();
             a.command = env.apply(&a.command);
         }
         for (_, v) in c.options.iter_mut() {
@@ -250,9 +348,10 @@ pub struct NewConnection {
     pub database: String,
     pub pod: String,
     pub container: String,
+    /// A [`TlsMode::key`]; empty or `auto` is left out.
+    pub tls: String,
 }
 
-/// Default port of a connection kind (0 = none).
 pub fn default_port(kind: &str) -> u16 {
     match kind {
         "postgres" | "postgresql" => 5432,
@@ -273,9 +372,205 @@ pub fn valid_id(id: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
 }
 
+// ── Encrypted connection settings ──
+//
+// Every value of a `[[connection]]` table except its actions is stored sealed
+// (see `secret`): the plain value is written as a TOML value (`"text"`, `5432`,
+// `{ a = 1 }`) and encrypted as a whole, so any type survives the round trip.
+// Plain values typed by hand still load, and are sealed the next time the
+// file is loaded or changed.
+
+/// Keys of a `[[connection]]` that are stored encrypted: all but its actions.
+fn is_sealed_key(key: &str) -> bool {
+    key != "action"
+}
+
+fn item_is_sealed(item: &toml_edit::Item) -> bool {
+    item.as_str().is_some_and(secret::is_sealed)
+}
+
+fn has_plain_fields(t: &toml_edit::Table) -> bool {
+    t.iter()
+        .any(|(k, item)| is_sealed_key(k) && !item_is_sealed(item))
+}
+
+/// The cipher for writing into `text`. A new key may only be created while the
+/// file holds no sealed value yet.
+fn write_cipher(text: &str) -> Result<Arc<Cipher>> {
+    secret::cipher(!text.contains(secret::PREFIX))
+}
+
+fn seal_value(c: &Cipher, v: &toml::Value) -> toml_edit::Value {
+    toml_edit::Value::from(c.seal(&v.to_string()))
+}
+
+fn unseal_value(c: &Cipher, sealed: &str) -> Result<toml::Value> {
+    let plain = c.open(sealed)?;
+    let mut t: toml::Table = toml::from_str(&format!("v = {plain}"))
+        .context("the decrypted value is not a TOML value")?;
+    t.remove("v").context("the decrypted value is empty")
+}
+
+/// Seal every plain value of a connection table, keeping spacing and comments.
+fn seal_table(t: &mut toml_edit::Table, c: &Cipher) -> Result<()> {
+    let keys: Vec<String> = t
+        .iter()
+        .filter(|(k, item)| is_sealed_key(k) && !item_is_sealed(item))
+        .map(|(k, _)| k.to_string())
+        .collect();
+    for k in keys {
+        let Some(item) = t.get(&k).cloned() else {
+            continue;
+        };
+        let decor = item.as_value().map(|v| v.decor().clone());
+        let Ok(mut v) = item.into_value() else {
+            continue;
+        };
+        v.decor_mut().clear();
+        let plain: toml::Value = unseal_plain(&v.to_string())
+            .with_context(|| format!("reading `{k}` of a connection"))?;
+        let mut sealed = seal_value(c, &plain);
+        if let Some(d) = decor {
+            *sealed.decor_mut() = d;
+        }
+        t.insert(&k, toml_edit::Item::Value(sealed));
+    }
+    Ok(())
+}
+
+fn unseal_plain(repr: &str) -> Result<toml::Value> {
+    let mut t: toml::Table = toml::from_str(&format!("v = {repr}"))?;
+    t.remove("v").context("empty value")
+}
+
+/// Encrypt the plain values of every connection in config.toml text.
+/// `None` when there is nothing to encrypt (the keyring is then not touched).
+pub fn seal_plain_fields(text: &str) -> Result<Option<String>> {
+    let mut doc: toml_edit::DocumentMut = text.parse().context("config.toml is not valid TOML")?;
+    let Some(list) = doc
+        .get_mut("connection")
+        .and_then(|i| i.as_array_of_tables_mut())
+    else {
+        return Ok(None);
+    };
+    if !list.iter().any(has_plain_fields) {
+        return Ok(None);
+    }
+    let c = write_cipher(text)?;
+    for t in list.iter_mut() {
+        seal_table(t, &c)?;
+    }
+    Ok(Some(doc.to_string()))
+}
+
+/// Decrypt the sealed values of every connection before deserializing.
+/// A connection that cannot be decrypted is left out, with a warning.
+fn unseal_connections(root: &mut toml::Table, warnings: &mut Vec<String>) {
+    let Some(toml::Value::Array(list)) = root.get_mut("connection") else {
+        return;
+    };
+    let mut cipher: Option<std::result::Result<Arc<Cipher>, String>> = None;
+    let mut n = 0;
+    list.retain_mut(|item| {
+        n += 1;
+        let Some(t) = item.as_table_mut() else {
+            return true;
+        };
+        match unseal_table(t, &mut cipher) {
+            Ok(()) => true,
+            Err(e) => {
+                warnings.push(format!("connection #{n} in config.toml was skipped: {e:#}"));
+                false
+            }
+        }
+    });
+}
+
+fn unseal_table(
+    t: &mut toml::Table,
+    cipher: &mut Option<std::result::Result<Arc<Cipher>, String>>,
+) -> Result<()> {
+    for (k, v) in t.iter_mut() {
+        let Some(sealed) = v
+            .as_str()
+            .filter(|s| secret::is_sealed(s))
+            .map(str::to_owned)
+        else {
+            continue;
+        };
+        let c = cipher
+            .get_or_insert_with(|| secret::cipher(false).map_err(|e| format!("{e:#}")))
+            .as_ref()
+            .map_err(|e| anyhow!("{e}"))?;
+        *v = unseal_value(c, &sealed).with_context(|| format!("decrypting `{k}`"))?;
+    }
+    Ok(())
+}
+
+/// The plain value of `key` in a connection table, decrypted if sealed.
+fn field_value(t: &toml_edit::Table, key: &str) -> Result<Option<toml::Value>> {
+    let Some(item) = t.get(key) else {
+        return Ok(None);
+    };
+    if let Some(s) = item.as_str().filter(|s| secret::is_sealed(s)) {
+        let c = secret::cipher(false)?;
+        return unseal_value(&c, s)
+            .with_context(|| format!("decrypting `{key}`"))
+            .map(Some);
+    }
+    let Ok(mut v) = item.clone().into_value() else {
+        return Ok(None);
+    };
+    v.decor_mut().clear();
+    unseal_plain(&v.to_string()).map(Some)
+}
+
+fn field_text(t: &toml_edit::Table, key: &str) -> Result<String> {
+    Ok(field_value(t, key)?
+        .and_then(|v| v.as_str().map(str::to_owned))
+        .unwrap_or_default())
+}
+
+/// Index of the connection with this id. Connections that cannot be
+/// decrypted never match.
+fn find_connection(list: &toml_edit::ArrayOfTables, id: &str) -> Option<usize> {
+    list.iter()
+        .position(|t| field_text(t, "id").is_ok_and(|v| v == id))
+}
+
+/// The dialog's fields as plain TOML values, in file order; empty ones are `None`.
+fn form_values(c: &NewConnection) -> Vec<(&'static str, Option<toml::Value>)> {
+    let text = |v: &str| {
+        let v = v.trim();
+        (!v.is_empty()).then(|| toml::Value::String(v.to_string()))
+    };
+    let tls = TlsMode::from_key(&c.tls).filter(|m| *m != TlsMode::Auto);
+    vec![
+        ("id", text(&c.id)),
+        ("name", text(&c.name)),
+        ("kind", text(&c.kind)),
+        ("host", text(&c.host)),
+        (
+            "port",
+            (c.port != 0).then(|| toml::Value::Integer(i64::from(c.port))),
+        ),
+        ("user", text(&c.user)),
+        // Passwords are kept verbatim (spaces may matter); the rest is trimmed.
+        (
+            "password",
+            (!c.password.is_empty()).then(|| toml::Value::String(c.password.clone())),
+        ),
+        ("database", text(&c.database)),
+        ("pod", text(&c.pod)),
+        ("container", text(&c.container)),
+        ("tls", tls.map(|m| toml::Value::String(m.key().into()))),
+    ]
+}
+
 /// Append a `[[connection]]` to config.toml text, keeping comments and layout.
+/// Its values are written encrypted.
 pub fn add_connection_to(text: &str, c: &NewConnection) -> Result<String> {
-    use toml_edit::{ArrayOfTables, DocumentMut, Item, Table, value};
+    use toml_edit::{ArrayOfTables, DocumentMut, Item, Table};
     check_fields(c)?;
     let mut doc: DocumentMut = text.parse().context("config.toml is not valid TOML")?;
     if !doc.contains_key("connection") {
@@ -284,44 +579,22 @@ pub fn add_connection_to(text: &str, c: &NewConnection) -> Result<String> {
     let list = doc["connection"]
         .as_array_of_tables_mut()
         .context("`connection` in config.toml is not a [[connection]] list")?;
-    if list
-        .iter()
-        .any(|t| t.get("id").and_then(|v| v.as_str()) == Some(c.id.as_str()))
-    {
+    if find_connection(list, &c.id).is_some() {
         anyhow::bail!("id '{}' is already used by another connection", c.id);
     }
+    let cipher = write_cipher(text)?;
     let mut t = Table::new();
-    t.decor_mut()
-        .set_prefix(format!("\n# ── {} ──\n", c.name.replace('\n', " ")));
-    for (k, v) in [
-        ("id", &c.id),
-        ("name", &c.name),
-        ("kind", &c.kind),
-        ("host", &c.host),
-    ] {
-        t.insert(k, value(v.trim()));
-    }
-    if c.port != 0 {
-        t.insert("port", value(i64::from(c.port)));
-    }
-    for (k, v) in [
-        ("user", &c.user),
-        ("password", &c.password),
-        ("database", &c.database),
-        ("pod", &c.pod),
-        ("container", &c.container),
-    ] {
-        // Passwords are kept verbatim (spaces may matter); the rest is trimmed.
-        let v = if k == "password" {
-            v.as_str()
-        } else {
-            v.trim()
-        };
-        if !v.is_empty() {
-            t.insert(k, value(v));
+    // No name in the comment: it would be in clear.
+    t.decor_mut().set_prefix("\n");
+    for (k, v) in form_values(c) {
+        if let Some(v) = v {
+            t.insert(k, Item::Value(seal_value(&cipher, &v)));
         }
     }
     list.push(t);
+    for t in list.iter_mut() {
+        seal_table(t, &cipher)?;
+    }
     let out = doc.to_string();
     parse(&out).context("the resulting config.toml is not valid")?;
     Ok(out)
@@ -335,64 +608,43 @@ pub fn remove_connection_from(text: &str, id: &str) -> Result<String> {
         .get_mut("connection")
         .and_then(|i| i.as_array_of_tables_mut())
         .context("there is no [[connection]] in config.toml")?;
-    let idx = list
-        .iter()
-        .position(|t| t.get("id").and_then(|v| v.as_str()) == Some(id))
+    let idx = find_connection(list, id)
         .with_context(|| format!("connection '{id}' is not in config.toml"))?;
     list.remove(idx);
     Ok(doc.to_string())
 }
 
-/// Keys of a `[[connection]]` that the connection dialog edits, in file order.
-const FORM_KEYS: [&str; 10] = [
-    "id",
-    "name",
-    "kind",
-    "host",
-    "port",
-    "user",
-    "password",
-    "database",
-    "pod",
-    "container",
-];
-
-/// Raw (not interpolated) form fields of a connection in config.toml text.
+/// Raw (decrypted, not interpolated) form fields of a connection in config.toml text.
 pub fn connection_fields_in(text: &str, id: &str) -> Result<NewConnection> {
     let doc: toml_edit::DocumentMut = text.parse().context("config.toml is not valid TOML")?;
-    let t = doc
+    let list = doc
         .get("connection")
         .and_then(|i| i.as_array_of_tables())
-        .and_then(|l| {
-            l.iter()
-                .find(|t| t.get("id").and_then(|v| v.as_str()) == Some(id))
-        })
         .with_context(|| format!("connection '{id}' is not in config.toml"))?;
-    let s = |k: &str| {
-        t.get(k)
-            .and_then(|v| v.as_str())
-            .unwrap_or_default()
-            .to_string()
-    };
+    let t = find_connection(list, id)
+        .and_then(|i| list.get(i))
+        .with_context(|| format!("connection '{id}' is not in config.toml"))?;
+    let s = |k: &str| field_text(t, k);
+    let host = s("host")?;
     Ok(NewConnection {
-        id: s("id"),
-        name: s("name"),
-        kind: s("kind"),
-        host: t
-            .get("host")
-            .and_then(|v| v.as_str())
-            .unwrap_or("127.0.0.1")
-            .to_string(),
-        port: t
-            .get("port")
+        id: s("id")?,
+        name: s("name")?,
+        kind: s("kind")?,
+        host: if host.is_empty() {
+            default_host()
+        } else {
+            host
+        },
+        port: field_value(t, "port")?
             .and_then(|v| v.as_integer())
             .and_then(|p| u16::try_from(p).ok())
             .unwrap_or(0),
-        user: s("user"),
-        password: s("password"),
-        database: s("database"),
-        pod: s("pod"),
-        container: s("container"),
+        user: s("user")?,
+        password: s("password")?,
+        database: s("database")?,
+        pod: s("pod")?,
+        container: s("container")?,
+        tls: s("tls")?,
     })
 }
 
@@ -405,65 +657,43 @@ pub fn connection_fields(id: &str) -> Result<NewConnection> {
 
 /// Change the form fields of the connection `old_id`. Everything else in its table
 /// (actions, options, icon, comments) is kept; emptied fields are removed.
+/// Changed values are written encrypted; unchanged ones are left as they are.
 pub fn update_connection_in(text: &str, old_id: &str, c: &NewConnection) -> Result<String> {
-    use toml_edit::{DocumentMut, Value, value};
+    use toml_edit::{DocumentMut, Item};
     check_fields(c)?;
     let mut doc: DocumentMut = text.parse().context("config.toml is not valid TOML")?;
     let list = doc
         .get_mut("connection")
         .and_then(|i| i.as_array_of_tables_mut())
         .context("there is no [[connection]] in config.toml")?;
-    let id_of = |t: &toml_edit::Table| t.get("id").and_then(|v| v.as_str()).map(str::to_owned);
-    if c.id != old_id
-        && list
-            .iter()
-            .any(|t| id_of(t).as_deref() == Some(c.id.as_str()))
-    {
+    if c.id != old_id && find_connection(list, &c.id).is_some() {
         anyhow::bail!("id '{}' is already used by another connection", c.id);
     }
-    let t = list
-        .iter_mut()
-        .find(|t| id_of(t).as_deref() == Some(old_id))
+    let idx = find_connection(list, old_id)
         .with_context(|| format!("connection '{old_id}' is not in config.toml"))?;
-    let port = (c.port != 0).then(|| i64::from(c.port));
-    for k in FORM_KEYS {
-        let new: Option<Value> = match k {
-            "port" => port.map(Value::from),
-            "password" => Some(c.password.clone())
-                .filter(|v| !v.is_empty())
-                .map(Value::from),
-            _ => {
-                let v = match k {
-                    "id" => &c.id,
-                    "name" => &c.name,
-                    "kind" => &c.kind,
-                    "host" => &c.host,
-                    "user" => &c.user,
-                    "database" => &c.database,
-                    "pod" => &c.pod,
-                    _ => &c.container,
-                };
-                Some(v.trim().to_string())
-                    .filter(|v| !v.is_empty())
-                    .map(Value::from)
-            }
-        };
+    let cipher = write_cipher(text)?;
+    let t = list.get_mut(idx).expect("index from find_connection");
+    for (k, new) in form_values(c) {
+        let old = field_value(t, k)?;
         match (new, t.get_mut(k).and_then(|i| i.as_value_mut())) {
             // Same value: leave the line exactly as written.
-            (Some(n), Some(old)) if old.to_string().trim() == n.to_string().trim() => {}
+            (Some(n), Some(_)) if old.as_ref() == Some(&n) => {}
             // Changed: keep the key's spacing and trailing comment.
-            (Some(n), Some(old)) => {
-                let decor = old.decor().clone();
-                *old = n;
-                *old.decor_mut() = decor;
+            (Some(n), Some(slot)) => {
+                let decor = slot.decor().clone();
+                *slot = seal_value(&cipher, &n);
+                *slot.decor_mut() = decor;
             }
             (Some(n), None) => {
-                t.insert(k, value(n));
+                t.insert(k, Item::Value(seal_value(&cipher, &n)));
             }
             (None, _) => {
                 t.remove(k);
             }
         }
+    }
+    for t in list.iter_mut() {
+        seal_table(t, &cipher)?;
     }
     let out = doc.to_string();
     parse(&out).context("the resulting config.toml is not valid")?;
@@ -521,10 +751,16 @@ fn edit_config_at(path: &Path, f: impl FnOnce(&str) -> Result<String>) -> Result
     let text =
         std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
     let out = f(&text)?;
-    std::fs::write(path.with_extension("toml.bak"), &text).context("writing config.toml.bak")?;
-    // Write a temp file and rename, so a crash never leaves a half-written config.
+    replace_config(path, &out, &text)
+}
+
+/// Write `text` to config.toml and `backup` to config.toml.bak, both owner-only.
+/// A temporary file and a rename keep a crash from leaving a half-written config.
+fn replace_config(path: &Path, text: &str, backup: &str) -> Result<()> {
+    fsutil::write_private(&path.with_extension("toml.bak"), backup)
+        .context("writing config.toml.bak")?;
     let tmp = path.with_extension("toml.tmp");
-    std::fs::write(&tmp, out).with_context(|| format!("writing {}", tmp.display()))?;
+    fsutil::write_private(&tmp, text).with_context(|| format!("writing {}", tmp.display()))?;
     std::fs::rename(&tmp, path).with_context(|| format!("replacing {}", path.display()))?;
     Ok(())
 }
@@ -580,7 +816,19 @@ mod tests {
             out.contains("# ─── PostgreSQL") || out.contains("PostgreSQL ─"),
             "section banners kept"
         );
-        let cfg: Config = toml::from_str(&out).unwrap();
+        assert!(
+            !out.contains("10.0.0.5") && !out.contains("\"two\""),
+            "values are encrypted"
+        );
+        assert!(
+            !out.contains("id = \"postgres\""),
+            "existing connections are encrypted too"
+        );
+        let (cfg, warnings) = parse(&out).unwrap();
+        assert!(
+            warnings.iter().all(|w| !w.contains("skipped")),
+            "{warnings:?}"
+        );
         let c = cfg.connections.last().unwrap();
         assert_eq!(
             (c.id.as_str(), c.name.as_str(), c.port),
@@ -616,16 +864,29 @@ mod tests {
         std::fs::write(&path, DEFAULT_CONFIG).unwrap();
         edit_config_at(&path, |t| add_connection_to(t, &new_conn())).unwrap();
         let added = std::fs::read_to_string(&path).unwrap();
-        assert!(added.contains("id = \"pg2\""));
+        assert!(
+            parse(&added)
+                .unwrap()
+                .0
+                .connections
+                .iter()
+                .any(|c| c.id == "pg2")
+        );
         assert_eq!(
             std::fs::read_to_string(dir.join("config.toml.bak")).unwrap(),
             DEFAULT_CONFIG
         );
+        use std::os::unix::fs::PermissionsExt;
+        for f in ["config.toml", "config.toml.bak"] {
+            let mode = std::fs::metadata(dir.join(f)).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600, "{f} is owner-only");
+        }
         // A failing edit leaves the file untouched.
         assert!(edit_config_at(&path, |t| remove_connection_from(t, "nope")).is_err());
         assert_eq!(std::fs::read_to_string(&path).unwrap(), added);
         edit_config_at(&path, |t| remove_connection_from(t, "pg2")).unwrap();
-        assert!(!std::fs::read_to_string(&path).unwrap().contains("pg2"));
+        let left = parse(&std::fs::read_to_string(&path).unwrap()).unwrap().0;
+        assert!(left.connections.iter().all(|c| c.id != "pg2"));
         assert!(!dir.join("config.toml.tmp").exists());
         std::fs::remove_dir_all(dir).ok();
     }
@@ -645,11 +906,12 @@ mod tests {
         c.container.clear();
         let out = update_connection_in(&text, "postgres", &c).unwrap();
         assert!(
-            out.contains("port = 6543   # default port"),
+            out.lines()
+                .any(|l| l.starts_with("port = \"enc:v1:") && l.ends_with("   # default port")),
             "trailing comment kept"
         );
-        let cfg: Config = toml::from_str(&out).unwrap();
-        let orig: Config = toml::from_str(DEFAULT_CONFIG).unwrap();
+        let cfg = parse(&out).unwrap().0;
+        let orig = parse(DEFAULT_CONFIG).unwrap().0;
         let (a, b) = (&orig.connections[0], &cfg.connections[0]);
         assert_eq!(
             (b.id.as_str(), b.name.as_str(), b.port),
@@ -658,11 +920,12 @@ mod tests {
         assert_eq!(b.container, None, "emptied field removed");
         assert_eq!(b.user, a.user);
         assert_eq!(b.actions.len(), a.actions.len());
-        // Unchanged fields leave the text identical.
-        let same = connection_fields_in(DEFAULT_CONFIG, "redis").unwrap();
+        // Unchanged fields leave the (encrypted) text identical.
+        let sealed = seal_plain_fields(DEFAULT_CONFIG).unwrap().unwrap();
+        let same = connection_fields_in(&sealed, "redis").unwrap();
         assert_eq!(
-            update_connection_in(DEFAULT_CONFIG, "redis", &same).unwrap(),
-            DEFAULT_CONFIG
+            update_connection_in(&sealed, "redis", &same).unwrap(),
+            sealed
         );
     }
 
@@ -677,14 +940,14 @@ mod tests {
     #[test]
     fn add_to_empty_config() {
         let out = add_connection_to("", &new_conn()).unwrap();
-        let cfg: Config = toml::from_str(&out).unwrap();
+        let cfg = parse(&out).unwrap().0;
         assert_eq!(cfg.connections.len(), 1);
     }
 
     #[test]
     fn remove_drops_connection_with_its_children() {
         let out = remove_connection_from(DEFAULT_CONFIG, "postgres").unwrap();
-        let cfg: Config = toml::from_str(&out).unwrap();
+        let cfg = parse(&out).unwrap().0;
         let ids: Vec<_> = cfg.connections.iter().map(|c| c.id.as_str()).collect();
         assert_eq!(ids, ["sqlserver", "mongodb", "redis", "kafka"]);
         assert!(!out.contains("pg_dumpall"), "postgres actions removed");
@@ -697,8 +960,145 @@ mod tests {
         assert!(remove_connection_from(DEFAULT_CONFIG, "nope").is_err());
         // Add then remove gives the connections back unchanged.
         let added = add_connection_to(DEFAULT_CONFIG, &new_conn()).unwrap();
-        let back: Config = toml::from_str(&remove_connection_from(&added, "pg2").unwrap()).unwrap();
+        let back = parse(&remove_connection_from(&added, "pg2").unwrap())
+            .unwrap()
+            .0;
         assert_eq!(back.connections.len(), orig.connections.len());
+    }
+
+    #[test]
+    fn sealing_keeps_every_value_and_hides_it() {
+        let sealed = seal_plain_fields(DEFAULT_CONFIG).unwrap().unwrap();
+        assert_eq!(
+            seal_plain_fields(&sealed).unwrap(),
+            None,
+            "nothing left to seal"
+        );
+        for secret in [
+            "\"${POSTGRES_PASSWORD}\"",
+            "postgres-server",
+            "auth_source =",
+            "27017",
+        ] {
+            assert!(!sealed.contains(secret), "{secret} is in clear");
+        }
+        assert!(sealed.contains("pg_dumpall"), "actions stay readable");
+        assert!(
+            sealed.contains("# ───────────────────────────── Redis"),
+            "comments kept"
+        );
+        let (plain, _) = parse(DEFAULT_CONFIG).unwrap();
+        let (back, warnings) = parse(&sealed).unwrap();
+        assert!(
+            warnings.iter().all(|w| !w.contains("skipped")),
+            "{warnings:?}"
+        );
+        assert_eq!(plain.connections.len(), back.connections.len());
+        for (a, b) in plain.connections.iter().zip(&back.connections) {
+            assert_eq!(
+                (
+                    &a.id,
+                    &a.name,
+                    &a.kind,
+                    &a.host,
+                    a.port,
+                    &a.user,
+                    &a.password
+                ),
+                (
+                    &b.id,
+                    &b.name,
+                    &b.kind,
+                    &b.host,
+                    b.port,
+                    &b.user,
+                    &b.password
+                )
+            );
+            assert_eq!(
+                (&a.database, &a.pod, &a.container),
+                (&b.database, &b.pod, &b.container)
+            );
+            assert_eq!(a.options, b.options);
+            assert_eq!(a.actions.len(), b.actions.len());
+        }
+    }
+
+    #[test]
+    fn plain_values_typed_by_hand_are_sealed() {
+        let sealed = seal_plain_fields(DEFAULT_CONFIG).unwrap().unwrap();
+        // The user replaces the encrypted host of redis with a plain one.
+        let mut lines: Vec<String> = sealed.lines().map(str::to_owned).collect();
+        let redis = lines.iter().position(|l| l.contains("── Redis")).unwrap();
+        let host = redis
+            + lines[redis..]
+                .iter()
+                .position(|l| l.starts_with("host = "))
+                .unwrap();
+        lines[host] = "host = \"10.1.2.3\"  # moved".into();
+        let edited = lines.join("\n");
+        let (cfg, _) = parse(&edited).unwrap();
+        assert_eq!(cfg.connections[3].host, "10.1.2.3");
+        let resealed = seal_plain_fields(&edited).unwrap().unwrap();
+        assert!(!resealed.contains("10.1.2.3"));
+        assert!(resealed.contains("  # moved"));
+        assert_eq!(parse(&resealed).unwrap().0.connections[3].host, "10.1.2.3");
+    }
+
+    #[test]
+    fn undecryptable_connection_is_skipped_with_a_warning() {
+        let other = crate::secret::Cipher::new(&[9; 32]);
+        let text = format!(
+            "[[connection]]\nid = \"{}\"\nname = \"x\"\nkind = \"redis\"\n\
+             [[connection]]\nid = \"ok\"\nname = \"ok\"\nkind = \"redis\"\n",
+            other.seal("\"lost\"")
+        );
+        let (cfg, warnings) = parse(&text).unwrap();
+        assert_eq!(cfg.connections.len(), 1);
+        assert_eq!(cfg.connections[0].id, "ok");
+        assert!(
+            warnings
+                .iter()
+                .any(|w| w.contains("connection #1") && w.contains("skipped"))
+        );
+        // It cannot be found (or edited) either, and the rest still can.
+        assert!(connection_fields_in(&text, "lost").is_err());
+        assert!(remove_connection_from(&text, "ok").is_ok());
+    }
+
+    #[test]
+    fn tls_mode_resolves_by_host() {
+        let mut c = parse(DEFAULT_CONFIG).unwrap().0.connections.remove(0);
+        assert_eq!(c.tls, TlsMode::Auto);
+        assert_eq!(c.tls_mode(), TlsMode::Off, "localhost");
+        c.host = "db.example.com".into();
+        assert_eq!(c.tls_mode(), TlsMode::Verify);
+        c.tls = TlsMode::Insecure;
+        assert_eq!(c.tls_mode(), TlsMode::Insecure);
+        for h in [
+            "localhost",
+            "127.0.0.1",
+            "127.1.2.3",
+            "::1",
+            "[::1]",
+            "/run/postgresql",
+            "",
+        ] {
+            assert!(is_local_host(h), "{h}");
+        }
+        for h in ["10.0.0.5", "192.168.1.2", "db.example.com", "::2"] {
+            assert!(!is_local_host(h), "{h}");
+        }
+        // The dialog's choice is stored (encrypted) and read back.
+        let mut n = new_conn();
+        n.tls = "insecure".into();
+        let out = add_connection_to("", &n).unwrap();
+        assert!(!out.contains("insecure"));
+        assert_eq!(parse(&out).unwrap().0.connections[0].tls, TlsMode::Insecure);
+        assert_eq!(connection_fields_in(&out, "pg2").unwrap().tls, "insecure");
+        n.tls = "auto".into();
+        let out = update_connection_in(&out, "pg2", &n).unwrap();
+        assert_eq!(parse(&out).unwrap().0.connections[0].tls, TlsMode::Auto);
     }
 
     #[test]
@@ -731,6 +1131,10 @@ mod tests {
         assert_eq!(c.password.as_deref(), Some("pre-s3cret-post"));
         assert_eq!(c.database.as_deref(), Some(""));
         assert_eq!(c.actions[0].command, "pg_dump -U alice {{db}}");
+        assert_eq!(
+            c.actions[0].written_command, "pg_dump -U ${DBDECK_T_USER} {{db}}",
+            "confirmations show the command as written"
+        );
         assert_eq!(c.host, "127.0.0.1");
         assert!(warnings.iter().any(|w| w.contains("DBDECK_T_MISSING")));
         std::fs::remove_dir_all(dir).ok();

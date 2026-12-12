@@ -617,7 +617,7 @@ impl QueryPage {
             chrono::Local::now().format("%Y%m%d-%H%M%S")
         );
         if let Some(path) = super::actions::ask_save_path(&self.ctx, &name).await {
-            match std::fs::write(&path, tsv) {
+            match crate::fsutil::write_private(&path, tsv) {
                 Ok(()) => self.ctx.toast(format!("Saved: {}", path.display())),
                 Err(e) => self.ctx.error(&e.into()),
             }

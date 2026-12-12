@@ -4,12 +4,12 @@ use anyhow::{Context, Result, bail};
 use async_trait::async_trait;
 use mongodb::Client;
 use mongodb::bson::{Bson, Document};
-use mongodb::options::{ClientOptions, Credential, ServerAddress};
+use mongodb::options::{ClientOptions, Credential, ServerAddress, Tls, TlsOptions};
 use tokio::sync::Mutex;
 
 use super::{Driver, pick_db, with_timeout};
 use crate::completion::{Candidate, Kind, Syntax};
-use crate::config::Connection;
+use crate::config::{Connection, TlsMode};
 use crate::model::{ActionSpec, Node, NodeKind, Preview, PropSection, QueryResult, ScriptKind};
 
 pub struct Mongo {
@@ -19,6 +19,7 @@ pub struct Mongo {
     password: Option<String>,
     auth_source: String,
     default_db: String,
+    tls: TlsMode,
     limit: usize,
     client: Mutex<Option<Client>>,
 }
@@ -38,6 +39,7 @@ impl Mongo {
                 .clone()
                 .filter(|d| !d.is_empty())
                 .unwrap_or_else(|| "admin".into()),
+            tls: c.tls_mode(),
             limit,
             client: Mutex::new(None),
         }
@@ -57,6 +59,14 @@ impl Mongo {
         opts.direct_connection = Some(true);
         opts.server_selection_timeout = Some(Duration::from_secs(5));
         opts.connect_timeout = Some(Duration::from_secs(5));
+        opts.tls = Some(match self.tls {
+            TlsMode::Off | TlsMode::Auto => Tls::Disabled,
+            m => Tls::Enabled(
+                TlsOptions::builder()
+                    .allow_invalid_certificates(m == TlsMode::Insecure)
+                    .build(),
+            ),
+        });
         if let Some(user) = &self.user {
             let mut cred = Credential::default();
             cred.username = Some(user.clone());

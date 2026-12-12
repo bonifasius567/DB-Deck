@@ -70,10 +70,11 @@ pub async fn run(ctx: Rc<Ctx>, spec: ActionSpec, database: Option<String>, open_
                 return;
             }
             ctx.toast(format!("Running: {}…", spec.label));
+            let env = credentials_env(&ctx.conn);
             let result = runtime::run(async move {
                 match container {
-                    Some(c) => podman::exec(c, command).await,
-                    None => podman::host(command).await,
+                    Some(c) => podman::exec(c, command, env).await,
+                    None => podman::host(command, env).await,
                 }
             })
             .await;
@@ -86,17 +87,9 @@ pub async fn run(ctx: Rc<Ctx>, spec: ActionSpec, database: Option<String>, open_
                 return;
             }
             match (spec.output, save_path) {
-                (OutputMode::Save, Some(path)) => {
-                    write_file(&ctx, &path, &out.stdout);
-                    if !out.stderr.trim().is_empty() {
-                        eprintln!(
-                            "dbdeck [{}] {}: {}",
-                            ctx.conn.id,
-                            spec.label,
-                            out.stderr.trim()
-                        );
-                    }
-                }
+                // stderr of a successful run is progress chatter (and is not
+                // sent to the journal, where anyone with log access reads it).
+                (OutputMode::Save, Some(path)) => write_file(&ctx, &path, &out.stdout),
                 (OutputMode::Toast, _) => {
                     let text = out.combined();
                     let line = text
@@ -120,10 +113,13 @@ async fn prompt(ctx: &Ctx, spec: &ActionSpec) -> Option<String> {
     let body = if spec.danger {
         format!(
             "{}\n\nThis can delete data and cannot be undone.",
-            if spec.description.is_empty() {
-                &spec.command
-            } else {
+            if !spec.description.is_empty() {
                 &spec.description
+            } else if !spec.written_command.is_empty() {
+                // As written, so `${VAR}` values are not shown.
+                &spec.written_command
+            } else {
+                &spec.command
             }
         )
     } else {
@@ -199,8 +195,38 @@ pub async fn ask_save_path(ctx: &Ctx, initial_name: &str) -> Option<PathBuf> {
         .and_then(|f| f.path())
 }
 
+/// The connection's credentials for `exec` and `host` actions, passed in the
+/// environment so commands can use them without putting them on a command line:
+/// `$DBDECK_HOST`, `$DBDECK_PORT`, `$DBDECK_USER`, `$DBDECK_PASSWORD`,
+/// `$DBDECK_DATABASE`, plus the variable the kind's own tools read.
+fn credentials_env(conn: &crate::config::Connection) -> Vec<(&'static str, String)> {
+    let user = conn.user.clone().unwrap_or_default();
+    let password = conn.password.clone().unwrap_or_default();
+    let mut env = vec![
+        ("DBDECK_HOST", conn.host.clone()),
+        ("DBDECK_PORT", conn.port.to_string()),
+        ("DBDECK_USER", user),
+        ("DBDECK_DATABASE", conn.database.clone().unwrap_or_default()),
+    ];
+    if !password.is_empty() {
+        let tool_var = match conn.kind.as_str() {
+            "postgres" | "postgresql" => Some("PGPASSWORD"),
+            "mysql" | "mariadb" => Some("MYSQL_PWD"),
+            "sqlserver" | "mssql" => Some("SQLCMDPASSWORD"),
+            "redis" | "valkey" => Some("REDISCLI_AUTH"),
+            _ => None,
+        };
+        if let Some(var) = tool_var {
+            env.push((var, password.clone()));
+        }
+        env.push(("DBDECK_PASSWORD", password));
+    }
+    env
+}
+
+/// Saved output can hold database contents: owner-only.
 fn write_file(ctx: &Ctx, path: &PathBuf, bytes: &[u8]) {
-    match std::fs::write(path, bytes) {
+    match crate::fsutil::write_private(path, bytes) {
         Ok(()) => ctx.toast(format!(
             "Saved: {} ({})",
             path.display(),

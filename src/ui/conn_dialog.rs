@@ -7,7 +7,7 @@ use std::rc::Rc;
 use adw::prelude::*;
 
 use super::glib_escape;
-use crate::config::{self, NewConnection};
+use crate::config::{self, NewConnection, TlsMode};
 use crate::{driver, runtime};
 
 /// (config kind, label shown in the dropdown)
@@ -40,6 +40,8 @@ struct Form {
     user: adw::EntryRow,
     password: adw::PasswordEntryRow,
     database: adw::EntryRow,
+    /// Encryption of the connection, [`TlsMode::ALL`] order.
+    tls: adw::ComboRow,
     pod: adw::EntryRow,
     container: adw::EntryRow,
     general: adw::PreferencesGroup,
@@ -99,6 +101,13 @@ pub fn present(
         user: entry("User"),
         password: adw::PasswordEntryRow::builder().title("Password").build(),
         database: entry("Default database"),
+        tls: {
+            let labels: Vec<&str> = TlsMode::ALL.iter().map(|m| m.label()).collect();
+            adw::ComboRow::builder()
+                .title("Encryption (TLS)")
+                .model(&gtk::StringList::new(&labels))
+                .build()
+        },
         pod: entry("Pod"),
         container: entry("Container (for the Log tab)"),
         general: adw::PreferencesGroup::builder().title("Connection").build(),
@@ -128,8 +137,8 @@ pub fn present(
     let server = adw::PreferencesGroup::builder()
         .title("Server")
         .description(
-            "Values may use ${VAR} from env_file (e.g. ${POSTGRES_PASSWORD}) \
-             so the password is not written into config.toml.",
+            "Settings are stored encrypted in config.toml. Values may also use \
+             ${VAR} from env_file (e.g. ${POSTGRES_PASSWORD}).",
         )
         .build();
     for row in [
@@ -138,6 +147,7 @@ pub fn present(
         form.user.upcast_ref(),
         form.password.upcast_ref(),
         form.database.upcast_ref(),
+        form.tls.upcast_ref(),
     ] {
         server.add(row);
     }
@@ -207,6 +217,9 @@ pub fn present(
             form.user.set_text(&c.user);
             form.password.set_text(&c.password);
             form.database.set_text(&c.database);
+            let tls = TlsMode::from_key(&c.tls).unwrap_or_default();
+            let idx = TlsMode::ALL.iter().position(|m| *m == tls).unwrap_or(0);
+            form.tls.set_selected(idx as u32);
             form.pod.set_text(&c.pod);
             form.container.set_text(&c.container);
         });
@@ -339,6 +352,7 @@ impl Form {
         self.port.set_visible(server);
         self.user.set_visible(db && server && kind != "redis");
         self.password.set_visible(db && server);
+        self.tls.set_visible(server);
         self.database.set_visible(db);
         self.database.set_title(match kind {
             "redis" => "Default DB (a number, e.g. 0)",
@@ -406,6 +420,16 @@ impl Form {
             database: visible(&self.database),
             pod: self.pod.text().to_string(),
             container: self.container.text().to_string(),
+            tls: if self.tls.is_visible() {
+                TlsMode::ALL
+                    .get(self.tls.selected() as usize)
+                    .copied()
+                    .unwrap_or_default()
+                    .key()
+                    .to_string()
+            } else {
+                String::new()
+            },
         }
     }
 

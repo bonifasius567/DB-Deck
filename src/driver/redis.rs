@@ -8,7 +8,7 @@ use tokio::sync::Mutex;
 
 use super::{Driver, pick_db, with_timeout};
 use crate::completion::{Candidate, Kind, Syntax};
-use crate::config::Connection;
+use crate::config::{Connection, TlsMode};
 use crate::model::{ActionSpec, Node, NodeKind, Preview, PropSection, QueryResult, ScriptKind};
 
 /// Keys listed per database in the browser.
@@ -20,6 +20,7 @@ pub struct Redis {
     user: Option<String>,
     password: Option<String>,
     default_db: String,
+    tls: TlsMode,
     limit: usize,
     /// One multiplexed connection per logical database index.
     conns: Mutex<HashMap<u32, MultiplexedConnection>>,
@@ -37,6 +38,7 @@ impl Redis {
                 .clone()
                 .filter(|d| !d.is_empty())
                 .unwrap_or_else(|| "0".into()),
+            tls: c.tls_mode(),
             limit,
             conns: Mutex::new(HashMap::new()),
         }
@@ -48,7 +50,16 @@ impl Redis {
             (None, Some(p)) => format!(":{}@", pct(p)),
             _ => String::new(),
         };
-        format!("redis://{auth}{}:{}/{db}", self.host, self.port)
+        // `rediss` = TLS (AUTH would otherwise cross the network in clear).
+        let (scheme, insecure) = match self.tls {
+            TlsMode::Off | TlsMode::Auto => ("redis", ""),
+            TlsMode::Verify => ("rediss", ""),
+            TlsMode::Insecure => ("rediss", "#insecure"),
+        };
+        format!(
+            "{scheme}://{auth}{}:{}/{db}{insecure}",
+            self.host, self.port
+        )
     }
 
     async fn conn(&self, db: u32) -> Result<MultiplexedConnection> {

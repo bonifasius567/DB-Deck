@@ -5,11 +5,12 @@ use std::time::Duration;
 use anyhow::{Context, Result, bail};
 use async_trait::async_trait;
 use tokio::sync::Mutex;
+use tokio_postgres::config::SslMode;
 use tokio_postgres::{Client, NoTls, SimpleQueryMessage};
 
 use super::{Dialect, DmlColumn, Driver, dml, pick_db, with_timeout};
 use crate::completion::{Candidate, Kind, Syntax};
-use crate::config::Connection;
+use crate::config::{Connection, TlsMode};
 use crate::model::{
     ActionSpec, Node, NodeKind, Preview, PropSection, QueryResult, ScriptKind, pairs,
 };
@@ -20,9 +21,21 @@ pub struct Postgres {
     user: String,
     password: String,
     default_db: String,
+    tls: TlsMode,
     limit: usize,
     /// One client per database (Postgres connections are bound to a database).
     clients: Mutex<HashMap<String, Arc<Client>>>,
+}
+
+/// Drive a connection until it closes.
+async fn watch<S, T>(connection: tokio_postgres::Connection<S, T>)
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+    T: tokio_postgres::tls::TlsStream + Unpin,
+{
+    if let Err(e) = connection.await {
+        eprintln!("dbdeck: postgres connection closed: {e}");
+    }
 }
 
 impl Postgres {
@@ -37,6 +50,7 @@ impl Postgres {
                 .clone()
                 .filter(|d| !d.is_empty())
                 .unwrap_or_else(|| "postgres".into()),
+            tls: c.tls_mode(),
             limit,
             clients: Mutex::new(HashMap::new()),
         }
@@ -57,17 +71,24 @@ impl Postgres {
             .dbname(db)
             .application_name("dbdeck")
             .connect_timeout(Duration::from_secs(5));
-        let (client, connection) = with_timeout("PostgreSQL", async {
-            cfg.connect(NoTls)
-                .await
-                .with_context(|| format!("connecting to database '{db}'"))
+        let tls = self.tls;
+        let client = with_timeout("PostgreSQL", async {
+            let context = || format!("connecting to database '{db}'");
+            if tls == TlsMode::Off {
+                let (client, connection) = cfg.connect(NoTls).await.with_context(context)?;
+                tokio::spawn(watch(connection));
+                return Ok(client);
+            }
+            // Require TLS: the password never crosses the network in clear.
+            cfg.ssl_mode(SslMode::Require);
+            let make = tokio_postgres_rustls::MakeRustlsConnect::new(
+                (*crate::tls::client_config(tls)?).clone(),
+            );
+            let (client, connection) = cfg.connect(make).await.with_context(context)?;
+            tokio::spawn(watch(connection));
+            Ok(client)
         })
         .await?;
-        tokio::spawn(async move {
-            if let Err(e) = connection.await {
-                eprintln!("dbdeck: postgres connection closed: {e}");
-            }
-        });
         let client = Arc::new(client);
         clients.insert(db.to_string(), client.clone());
         Ok(client)

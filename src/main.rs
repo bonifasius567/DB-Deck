@@ -5,9 +5,12 @@ mod beautify;
 mod completion;
 mod config;
 mod driver;
+mod fsutil;
 mod model;
 mod podman;
 mod runtime;
+mod secret;
+mod tls;
 mod transfer;
 mod ui;
 
@@ -16,6 +19,7 @@ use adw::prelude::*;
 const APP_ID: &str = "dev.local.DbDeck";
 
 fn main() -> gtk::glib::ExitCode {
+    tls::install_provider();
     // Start the I/O runtime before any window exists.
     runtime::runtime();
 

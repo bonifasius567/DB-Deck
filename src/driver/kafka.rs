@@ -10,11 +10,12 @@ use tokio::sync::Mutex;
 
 use super::{Driver, with_timeout};
 use crate::completion::{Candidate, Kind, Syntax};
-use crate::config::Connection;
+use crate::config::{Connection, TlsMode};
 use crate::model::{ActionSpec, Node, NodeKind, Preview, PropSection, QueryResult, ScriptKind};
 
 pub struct Kafka {
     brokers: Vec<String>,
+    tls: TlsMode,
     limit: usize,
     client: Mutex<Option<std::sync::Arc<Client>>>,
 }
@@ -39,8 +40,24 @@ impl Kafka {
                     if c.port == 0 { 9092 } else { c.port }
                 )]
             });
+        // With several brokers `auto` follows the first one.
+        let tls = match c.tls {
+            TlsMode::Auto => {
+                let host = brokers
+                    .first()
+                    .and_then(|b| b.rsplit_once(':').map(|(h, _)| h.to_string()))
+                    .unwrap_or_else(|| c.host.clone());
+                if crate::config::is_local_host(&host) {
+                    TlsMode::Off
+                } else {
+                    TlsMode::Verify
+                }
+            }
+            m => m,
+        };
         Self {
             brokers,
+            tls,
             limit,
             client: Mutex::new(None),
         }
@@ -56,14 +73,13 @@ impl Kafka {
             deadline: Some(Duration::from_secs(6)),
             ..Default::default()
         };
-        let client = with_timeout("Kafka", async {
-            Ok(ClientBuilder::new(self.brokers.clone())
-                .client_id("dbdeck")
-                .backoff_config(backoff)
-                .build()
-                .await?)
-        })
-        .await?;
+        let mut builder = ClientBuilder::new(self.brokers.clone())
+            .client_id("dbdeck")
+            .backoff_config(backoff);
+        if self.tls != TlsMode::Off {
+            builder = builder.tls_config(crate::tls::client_config(self.tls)?);
+        }
+        let client = with_timeout("Kafka", async { Ok(builder.build().await?) }).await?;
         let client = std::sync::Arc::new(client);
         *guard = Some(client.clone());
         Ok(client)
