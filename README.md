@@ -21,7 +21,7 @@ shows the pod status (checked every `poll_seconds`).
 - **Double-click / Enter**: tables, views, and collections open as *Select Top N* (`row_limit`). Other branches expand or collapse. Functions, indexes, and similar objects open as a CREATE script.
 - **Right-click / Menu key / Shift+F10**: Select Top N, New Query (in that database's context), **Script As ▸ CREATE / SELECT / INSERT / UPDATE / DELETE / DROP / EXECUTE**, Properties, Copy Name, and Refresh. Connection rows also have Disconnect, Pod ▸ Start/Stop/Restart, Log, Maintenance, Edit config.toml, Edit Connection…, and Remove Connection….
 - Scripts are **never run automatically**: they open in a new Query tab. UPDATE/DELETE templates use `WHERE false` / `WHERE 1 = 0` until you replace the condition.
-- The **filter box** narrows the already loaded objects by name. A table's columns, indexes, and other children stay visible when the table name matches.
+- The **filter box** searches objects by name (case-insensitive). While you type, it loads the databases, schemas, and folders of running connections and hides every branch with no match. A table's columns, indexes, and other children stay visible when the table name matches. Clearing the box collapses the branches the filter opened.
 - **F5** in the tree refreshes the selected node.
 
 ### Managing connections

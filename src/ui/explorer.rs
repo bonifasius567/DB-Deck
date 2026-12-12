@@ -1,8 +1,8 @@
 //! Object Explorer: the sidebar tree of connections and their objects
 //! (lazy loading, filter, context menu, refresh), in the style of SSMS / DBeaver.
 
-use std::cell::RefCell;
-use std::collections::HashMap;
+use std::cell::{Cell, RefCell};
+use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
 use adw::prelude::*;
@@ -28,7 +28,15 @@ pub struct Explorer {
     #[cfg_attr(not(debug_assertions), allow(dead_code))]
     search: gtk::SearchEntry,
     selection: gtk::SingleSelection,
+    tree: gtk::TreeListModel,
     filter: gtk::CustomFilter,
+    /// Lowercased filter text.
+    query: Rc<RefCell<String>>,
+    /// Containers the filter expanded (collapsed again when it is cleared),
+    /// and the keys of every row it touched, so each is expanded only once.
+    auto_expanded: RefCell<Vec<glib::WeakRef<gtk::TreeListRow>>>,
+    auto_seen: RefCell<HashSet<String>>,
+    refilter_pending: Cell<bool>,
     tabs: Rc<Tabs>,
     pod_action: PodAction,
     /// Status dot of each visible connection row (rows are recycled, so the
@@ -43,7 +51,7 @@ impl Explorer {
     pub fn new(tabs: Rc<Tabs>, pod_action: PodAction) -> Rc<Self> {
         let widget = gtk::Box::new(gtk::Orientation::Vertical, 0);
         let search = gtk::SearchEntry::builder()
-            .placeholder_text("Filter loaded objects")
+            .placeholder_text("Filter objects")
             .margin_start(8)
             .margin_end(8)
             .margin_top(6)
@@ -73,7 +81,7 @@ impl Explorer {
                         .is_some_and(|r| visible(r, &q))
             })
         };
-        let filtered = gtk::FilterListModel::new(Some(tree), Some(filter.clone()));
+        let filtered = gtk::FilterListModel::new(Some(tree.clone()), Some(filter.clone()));
         let selection = gtk::SingleSelection::builder()
             .model(&filtered)
             .autoselect(false)
@@ -96,7 +104,12 @@ impl Explorer {
             root,
             search: search.clone(),
             selection,
+            tree,
             filter,
+            query: query.clone(),
+            auto_expanded: RefCell::default(),
+            auto_seen: RefCell::default(),
+            refilter_pending: Cell::new(false),
             tabs,
             pod_action,
             dots: RefCell::default(),
@@ -109,8 +122,27 @@ impl Explorer {
         {
             let t = this.clone();
             search.connect_search_changed(move |e| {
-                query.replace(e.text().trim().to_lowercase());
-                t.filter.changed(gtk::FilterChange::Different);
+                let q = e.text().trim().to_lowercase();
+                let was_empty = query.replace(q.clone()).is_empty();
+                if q.is_empty() {
+                    if !was_empty {
+                        t.end_search();
+                    }
+                    t.filter.changed(gtk::FilterChange::Different);
+                } else {
+                    t.schedule_refilter();
+                }
+            });
+        }
+        {
+            // Branches load asynchronously: re-run the search as they arrive.
+            let weak = Rc::downgrade(&this);
+            this.tree.connect_items_changed(move |_, _, _, _| {
+                if let Some(t) = weak.upgrade()
+                    && !t.query.borrow().is_empty()
+                {
+                    t.schedule_refilter();
+                }
             });
         }
         {
@@ -318,6 +350,61 @@ impl Explorer {
         }
         row.set_expanded(true);
         false
+    }
+
+    /// Expand newly visible containers and re-evaluate the filter, at most
+    /// once per short interval however many branches finish loading.
+    fn schedule_refilter(self: &Rc<Self>) {
+        if self.refilter_pending.replace(true) {
+            return;
+        }
+        let weak = Rc::downgrade(self);
+        glib::timeout_add_local_once(std::time::Duration::from_millis(120), move || {
+            let Some(t) = weak.upgrade() else { return };
+            t.refilter_pending.set(false);
+            if !t.query.borrow().is_empty() {
+                t.expand_for_search();
+            }
+            t.filter.changed(gtk::FilterChange::Different);
+        });
+    }
+
+    /// Load every container (connection, database, schema, folder) of the
+    /// running connections, so the filter can find objects not opened yet.
+    /// Objects themselves (tables, collections, ...) are not expanded.
+    fn expand_for_search(&self) {
+        let rows: Vec<gtk::TreeListRow> = (0..self.tree.n_items())
+            .filter_map(|i| self.tree.item(i).and_downcast::<gtk::TreeListRow>())
+            .collect();
+        for row in rows {
+            if row.is_expanded() || !row.is_expandable() {
+                continue;
+            }
+            let Some(ti) = tree_item(&row) else { continue };
+            if !ti.node.kind.is_container() {
+                continue;
+            }
+            let pod = self.pods.borrow().get(&ti.ctx.conn.id).copied();
+            if pod.is_some_and(|p| !p.is_up()) {
+                continue;
+            }
+            let key = format!("{}\u{1f}{}", ti.ctx.conn.id, ti.node.path.join("\u{1f}"));
+            if !self.auto_seen.borrow_mut().insert(key) {
+                continue; // collapsed by the user during this search
+            }
+            row.set_expanded(true);
+            self.auto_expanded.borrow_mut().push(row.downgrade());
+        }
+    }
+
+    /// Filter cleared: collapse what the search expanded, deepest first.
+    fn end_search(&self) {
+        for row in self.auto_expanded.take().iter().rev() {
+            if let Some(r) = row.upgrade() {
+                r.set_expanded(false);
+            }
+        }
+        self.auto_seen.borrow_mut().clear();
     }
 
     /// Type into the filter box (debug autopilot).
@@ -661,22 +748,48 @@ fn placeholder(label: &str, kind: NodeKind) -> Node {
     }
 }
 
-/// Filter rule: a row is shown when its outermost object ancestor (a table,
-/// collection, key, ...) matches, so a table's columns follow the table.
-/// Connections, databases, schemas and folders always stay visible.
+/// Filter rule: a row is shown when it or one of its ancestors matches (so a
+/// matching table keeps its columns), or when something loaded below it
+/// matches (the path down to a match). Branches still loading stay visible.
 fn visible(row: &gtk::TreeListRow, query: &str) -> bool {
-    let mut top: Option<String> = None;
+    let Some(ti) = tree_item(row) else {
+        return true;
+    };
+    if ti.node.kind == NodeKind::Error || is_loading(&ti.node) {
+        return true;
+    }
     let mut cur = Some(row.clone());
     while let Some(r) = cur {
-        if let Some(ti) = tree_item(&r)
-            && !ti.node.kind.is_container()
-            && !matches!(ti.node.kind, NodeKind::Placeholder | NodeKind::Error)
-        {
-            top = Some(ti.node.label);
+        if label_matches(&r, query) {
+            return true;
         }
         cur = r.parent();
     }
-    top.is_none_or(|label| label.to_lowercase().contains(query))
+    match_below(row, query)
+}
+
+fn is_loading(node: &Node) -> bool {
+    node.kind == NodeKind::Placeholder && node.label == "Loading…"
+}
+
+fn label_matches(row: &gtk::TreeListRow, query: &str) -> bool {
+    tree_item(row).is_some_and(|ti| {
+        !matches!(ti.node.kind, NodeKind::Placeholder | NodeKind::Error)
+            && ti.node.label.to_lowercase().contains(query)
+    })
+}
+
+/// A loaded descendant matches, or a container below has not loaded yet.
+fn match_below(row: &gtk::TreeListRow, query: &str) -> bool {
+    if !row.is_expanded() {
+        return row.is_expandable() && tree_item(row).is_some_and(|ti| ti.node.kind.is_container());
+    }
+    let n = row.children().map_or(0, |m| m.n_items());
+    (0..n).filter_map(|i| row.child_row(i)).any(|child| {
+        tree_item(&child).is_some_and(|ti| is_loading(&ti.node))
+            || label_matches(&child, query)
+            || match_below(&child, query)
+    })
 }
 
 /// Name to copy: `schema.table` for objects inside a schema, else the label.
