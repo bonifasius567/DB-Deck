@@ -496,8 +496,41 @@ fn dml_columns(cols: Vec<Column>) -> Vec<DmlColumn> {
 
 #[async_trait]
 impl Driver for MySql {
-    fn query_hint(&self) -> &'static str {
-        "SHOW FULL PROCESSLIST;   — Ctrl+Enter to run"
+    fn snippets(&self) -> Vec<(&'static str, &'static str)> {
+        vec![
+            (
+                "Running queries",
+                "SELECT ID, USER, HOST, DB, COMMAND, TIME, STATE, LEFT(INFO, 200) AS query\nFROM information_schema.PROCESSLIST\nWHERE COMMAND <> 'Sleep'\nORDER BY TIME DESC;",
+            ),
+            (
+                "Open transactions",
+                "SELECT trx_id, trx_state, trx_started, trx_mysql_thread_id, LEFT(trx_query, 200) AS query\nFROM information_schema.INNODB_TRX\nORDER BY trx_started;",
+            ),
+            (
+                "Table sizes",
+                "SELECT TABLE_NAME, ENGINE, TABLE_ROWS,\n       ROUND((DATA_LENGTH + INDEX_LENGTH) / 1024 / 1024, 2) AS size_mb\nFROM information_schema.TABLES\nWHERE TABLE_SCHEMA = DATABASE()\nORDER BY size_mb DESC;",
+            ),
+            ("Server variables", "SHOW VARIABLES LIKE '%buffer%';"),
+            ("Status counters", "SHOW GLOBAL STATUS LIKE 'Threads%';"),
+            ("InnoDB status", "SHOW ENGINE INNODB STATUS;"),
+            ("Kill a query", "KILL QUERY 12345; -- the ID from Running queries"),
+            (
+                "Create table",
+                "CREATE TABLE example (\n    id BIGINT AUTO_INCREMENT PRIMARY KEY,\n    name VARCHAR(100) NOT NULL,\n    created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP\n) ENGINE = InnoDB DEFAULT CHARSET = utf8mb4;",
+            ),
+            (
+                "Upsert",
+                "INSERT INTO example (id, name)\nVALUES (1, 'a')\nON DUPLICATE KEY UPDATE name = VALUES(name);",
+            ),
+        ]
+    }
+
+    fn can_explain(&self) -> bool {
+        true
+    }
+
+    async fn explain(&self, database: Option<&str>, text: &str) -> Result<QueryResult> {
+        self.execute(database, &format!("EXPLAIN {}", text.trim())).await
     }
 
     fn builtin_actions(&self) -> Vec<ActionSpec> {

@@ -313,8 +313,46 @@ fn ident(s: &str) -> String {
 
 #[async_trait]
 impl Driver for Postgres {
-    fn query_hint(&self) -> &'static str {
-        "SELECT * FROM pg_stat_activity;   — Ctrl+Enter to run"
+    fn snippets(&self) -> Vec<(&'static str, &'static str)> {
+        vec![
+            (
+                "Running queries",
+                "SELECT pid, usename, datname, state, now() - query_start AS duration,\n       wait_event_type, wait_event, left(query, 200) AS query\nFROM pg_stat_activity\nWHERE state <> 'idle' AND pid <> pg_backend_pid()\nORDER BY duration DESC NULLS LAST;",
+            ),
+            (
+                "Blocked queries",
+                "SELECT blocked.pid, blocked.usename, blocking.pid AS blocking_pid,\n       left(blocked.query, 120) AS blocked_query, left(blocking.query, 120) AS blocking_query\nFROM pg_stat_activity blocked\nJOIN pg_stat_activity blocking ON blocking.pid = ANY (pg_blocking_pids(blocked.pid));",
+            ),
+            (
+                "Table sizes",
+                "SELECT schemaname, relname, n_live_tup AS rows,\n       pg_size_pretty(pg_total_relation_size(relid)) AS total_size\nFROM pg_stat_user_tables\nORDER BY pg_total_relation_size(relid) DESC\nLIMIT 25;",
+            ),
+            (
+                "Unused indexes",
+                "SELECT schemaname, relname, indexrelname, idx_scan,\n       pg_size_pretty(pg_relation_size(indexrelid)) AS size\nFROM pg_stat_user_indexes\nWHERE idx_scan = 0\nORDER BY pg_relation_size(indexrelid) DESC;",
+            ),
+            (
+                "Cache hit ratio",
+                "SELECT datname,\n       round(blks_hit * 100.0 / nullif(blks_hit + blks_read, 0), 2) AS cache_hit_pct\nFROM pg_stat_database\nWHERE datname IS NOT NULL;",
+            ),
+            ("Cancel a query", "SELECT pg_cancel_backend(12345); -- the pid from Running queries"),
+            (
+                "Create table",
+                "CREATE TABLE public.example (\n    id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,\n    name text NOT NULL,\n    created_at timestamptz NOT NULL DEFAULT now()\n);",
+            ),
+            (
+                "Upsert",
+                "INSERT INTO public.example (id, name)\nVALUES (1, 'a')\nON CONFLICT (id) DO UPDATE SET name = EXCLUDED.name;",
+            ),
+        ]
+    }
+
+    fn can_explain(&self) -> bool {
+        true
+    }
+
+    async fn explain(&self, database: Option<&str>, text: &str) -> Result<QueryResult> {
+        self.execute(database, &format!("EXPLAIN {}", text.trim())).await
     }
 
     fn builtin_actions(&self) -> Vec<ActionSpec> {

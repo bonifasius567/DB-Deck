@@ -54,7 +54,7 @@ Right-click a database → **Export…**, or a database or connection → **Impo
 
 | Tab | Contents |
 |---|---|
-| **Query** | A **Database** dropdown (the databases on the server; db index for Redis), an editor with syntax highlighting and suggestions (see below), and a result grid. SQL for Postgres/SQL Server/MySQL/SQLite (`GO` separates SQL Server batches), `runCommand` JSON for MongoDB, Redis commands (one per line), Kafka commands (`topics`, `describe`, `consume`, `produce`, `create-topic`, `delete-topic`). Ctrl+Enter or F5 runs the selected text, or the whole editor when nothing is selected. Results can be copied or saved as TSV. Open as many Query tabs as you like. |
+| **Query** | A **Database** dropdown (the databases on the server; db index for Redis), an editor with syntax highlighting and suggestions (see below), and a result grid. SQL for Postgres/SQL Server/MySQL/SQLite (`GO` separates SQL Server batches), `runCommand` JSON for MongoDB, Redis commands (one per line), Kafka commands (`topics`, `describe`, `consume`, `produce`, `create-topic`, `delete-topic`). Ctrl+Enter or F5 runs the selected text, or the whole editor when nothing is selected. The toolbar has **Snippets** (ready-made queries for the database: running queries, locks, table sizes, missing indexes, templates, ...), **Beautify**, **Comment**, **Explain** (the query plan, without running the query), and Open / Save / Clear for the editor. Results can be copied or saved as TSV. Open as many Query tabs as you like. |
 | **Properties** | Server, database, table/view, collection, key, or topic. For tables: estimated rows, sizes, owner, last VACUUM/ANALYZE, columns, indexes, constraints, and the foreign keys that reference it. |
 | **Maintenance** | Server version, pod start/stop/restart, the database that actions run against, the driver's built-in actions (VACUUM, backup, FLUSHDB, create/delete topic, ...) and custom actions from the config. Dangerous actions ask for confirmation. |
 | **Log** | `podman logs --tail N <container>`, with a follow mode. |
@@ -71,6 +71,10 @@ The editor is a GtkSourceView with line numbers, bracket matching, and auto-inde
   - MongoDB: commands, options, `$` operators, and collection names.
   - Redis: commands with their arguments on the first word of a line, then key names (up to 1000 from `SCAN`).
   - Kafka: commands, then topic names.
+- **Beautify** (Ctrl+Shift+F) formats the selection, or the whole editor: SQL gets upper-case keywords and one clause per line (T-SQL batches stay split by `GO`), MongoDB commands become indented JSON. Ctrl+Z undoes it.
+- **Comment** (Ctrl+/) adds or removes `--` on the lines the selection touches.
+- **Explain** shows the plan with `EXPLAIN` (PostgreSQL, MySQL), `EXPLAIN QUERY PLAN` (SQLite), or `SET SHOWPLAN_TEXT ON` on a separate connection (SQL Server).
+- **Snippets** are inserted after the current text and selected, so Ctrl+Enter runs just the snippet.
 - Object names are loaded when the tab opens, when the database field changes, and after a statement that creates, alters, or drops something.
 
 ### Keyboard shortcuts
@@ -80,6 +84,9 @@ The editor is a GtkSourceView with line numbers, bracket matching, and auto-inde
 | Ctrl+N / Ctrl+T | New query for the connection/database selected in the tree |
 | Ctrl+Enter / F5 | Run query |
 | Ctrl+Space | Show suggestions in the query editor |
+| Ctrl+Shift+F | Beautify the query |
+| Ctrl+/ | Comment or uncomment lines |
+| Ctrl+O / Ctrl+S | Open / save the query as a file |
 | Ctrl+W | Close tab |
 | Ctrl+Tab, Ctrl+PgUp/PgDn | Switch tabs |
 | Ctrl+R | Reload config.toml and style.css |
@@ -145,9 +152,9 @@ Loaded after [data/style.css](data/style.css), so every class there can be overr
 ### 3. A new database driver
 
 1. Create `src/driver/<name>.rs` with a struct that implements the `Driver` trait
-   ([src/driver/mod.rs](src/driver/mod.rs)): `ping`, `browse`, `execute`, plus the optional `preview`,
+   ([src/driver/mod.rs](src/driver/mod.rs)): `ping`, `browse`, `execute`, plus the optional `preview`, `snippets` (the Snippets menu), `can_explain`/`explain`,
    `scripts`/`script` (the *Script As* menu), `properties`, `syntax`/`completions` (query editor
-   highlighting and suggestions), `builtin_actions`, `query_hint`,
+   highlighting and suggestions), `builtin_actions`,
    `context_label`, `context_of`, and `disconnect`. `Node::folder` creates a folder (its key starts with `@`), and
    `NodeKind` decides the icon and the right-click menu.
 2. Add `mod <name>;` and one line in `driver::create()`.
@@ -165,6 +172,7 @@ src/
   config.rs        config.toml parsing, ${VAR} interpolation, add/edit/remove connection
   model.rs         Node, NodeKind, ScriptKind, PropSection, QueryResult, ActionSpec
   completion.rs    query-editor suggestions: keyword lists, alias resolution, ranking
+  beautify.rs      query-editor Beautify (SQL / JSON formatting) and Toggle Comment
   transfer.rs      database export/import: .bak, pg_dump, mysqldump, mongodump, SQLite files, SQL scripts
   runtime.rs       tokio runtime + bridge to the GTK main loop
   podman.rs        pod status/start/stop, logs, exec
@@ -199,6 +207,6 @@ Debug builds also have helpers for checking the UI without clicking:
 `DBDECK_OPEN=postgres DBDECK_EXPAND=postgres/public DBDECK_TAB=properties DBDECK_SCREENSHOT=/tmp/x.png cargo run`.
 Other variables: `DBDECK_QUERY=<text>`, `DBDECK_TAB=query|properties|maintenance|logs`,
 `DBDECK_TAB=export|import` (the dialogs), `DBDECK_FILTER=<text>`, `DBDECK_ACTION=<action>[:<arg>]` (e.g. `edit-connection:postgres`),
-`DBDECK_COMPLETE=<text>` (opens a Query tab and shows the suggestions at `‸` in the text), and
+`DBDECK_TOOL=beautify|comment|explain|snippets` (with `DBDECK_QUERY`: uses that toolbar tool instead of running the text), `DBDECK_COMPLETE=<text>` (opens a Query tab and shows the suggestions at `‸` in the text), and
 `DBDECK_SHOT_DELAY=<ms>`. `DBDECK_EXPAND` paths use node keys (folders start with `@`, e.g.
 `app/public/@tables/users`).

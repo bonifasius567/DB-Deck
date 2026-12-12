@@ -26,8 +26,20 @@ mod sqlserver;
 /// and keep their connections internally, so they can be shared as `Arc<dyn Driver>`.
 #[async_trait]
 pub trait Driver: Send + Sync {
-    /// Placeholder text for the query editor.
-    fn query_hint(&self) -> &'static str;
+    /// Ready-made queries offered in the Query tab's Snippets menu: (label, text).
+    fn snippets(&self) -> Vec<(&'static str, &'static str)> {
+        Vec::new()
+    }
+
+    /// Whether [`Driver::explain`] is available.
+    fn can_explain(&self) -> bool {
+        false
+    }
+
+    /// The query plan of `text`, without running it.
+    async fn explain(&self, _database: Option<&str>, _text: &str) -> Result<QueryResult> {
+        bail!("query plans are not available for this database")
+    }
 
     /// Label for the "database" field of the Query tab (`None` hides it).
     fn context_label(&self) -> Option<&'static str> {
@@ -120,10 +132,6 @@ struct NoDriver(String);
 
 #[async_trait]
 impl Driver for NoDriver {
-    fn query_hint(&self) -> &'static str {
-        "This connection has no database driver."
-    }
-
     fn context_label(&self) -> Option<&'static str> {
         None
     }

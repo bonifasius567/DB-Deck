@@ -5,6 +5,8 @@
 //! `DBDECK_TAB=<query|properties|maintenance|logs|export|import>`  open a tab (or the
 //!   Export / Import dialog) for the selected node
 //! `DBDECK_QUERY=<text>`  open a Query tab for the connection and run text
+//! `DBDECK_TOOL=<beautify|comment|explain|snippets>`  with DBDECK_QUERY: put the text in
+//!   the editor without running it, then use that Query-tab tool
 //! `DBDECK_COMPLETE=<text>`  open a Query tab with text (not run) and show the
 //!   suggestion popup at `‸` in the text (or at its end)
 //! `DBDECK_FILTER=<text>`  type into the tree's filter box once the path is revealed
@@ -33,6 +35,7 @@ pub fn autopilot(win: &Rc<Window>) {
             .unwrap_or_default();
         let (tab, query, filter) = (env("DBDECK_TAB"), env("DBDECK_QUERY"), env("DBDECK_FILTER"));
         let complete = env("DBDECK_COMPLETE");
+        let tool = env("DBDECK_TOOL");
         let w = win.clone();
         let tries = Cell::new(0);
         // Wait for each level to load, then act on the selected node.
@@ -69,7 +72,12 @@ pub fn autopilot(win: &Rc<Window>) {
                 }
                 if let Some(q) = &query {
                     let db = ti.ctx.driver.context_of(&ti.node.path);
-                    w.tabs.open_query(&ti.ctx, db, q, true, None);
+                    let page = w.tabs.open_query(&ti.ctx, db, q, tool.is_none(), None);
+                    if let Some(tool) = tool.clone() {
+                        glib::timeout_add_local_once(Duration::from_millis(1000), move || {
+                            page.debug_tool(&tool)
+                        });
+                    }
                 }
                 if let Some(text) = &complete {
                     let db = ti.ctx.driver.context_of(&ti.node.path);

@@ -736,8 +736,57 @@ fn cell(d: &ColumnData<'static>) -> String {
 
 #[async_trait]
 impl Driver for SqlServer {
-    fn query_hint(&self) -> &'static str {
-        "SELECT name, state_desc FROM sys.databases;   — Ctrl+Enter to run"
+    fn snippets(&self) -> Vec<(&'static str, &'static str)> {
+        vec![
+            (
+                "Running requests",
+                "SELECT r.session_id, s.login_name, DB_NAME(r.database_id) AS [database], r.status,\n       r.wait_type, r.total_elapsed_time / 1000 AS seconds, LEFT(t.text, 200) AS query\nFROM sys.dm_exec_requests r\nJOIN sys.dm_exec_sessions s ON s.session_id = r.session_id\nCROSS APPLY sys.dm_exec_sql_text(r.sql_handle) t\nWHERE r.session_id <> @@SPID\nORDER BY r.total_elapsed_time DESC;",
+            ),
+            (
+                "Blocking",
+                "SELECT session_id, blocking_session_id, wait_type, wait_time, DB_NAME(database_id) AS [database]\nFROM sys.dm_exec_requests\nWHERE blocking_session_id <> 0;",
+            ),
+            (
+                "Table sizes",
+                "SELECT OBJECT_SCHEMA_NAME(object_id) AS [schema], OBJECT_NAME(object_id) AS [table],\n       SUM(CASE WHEN index_id IN (0, 1) THEN row_count END) AS [rows],\n       SUM(reserved_page_count) * 8 / 1024.0 AS reserved_mb\nFROM sys.dm_db_partition_stats\nWHERE OBJECTPROPERTY(object_id, 'IsUserTable') = 1\nGROUP BY object_id\nORDER BY reserved_mb DESC;",
+            ),
+            (
+                "Missing indexes",
+                "SELECT TOP (20) d.statement AS [table], d.equality_columns, d.inequality_columns,\n       d.included_columns, s.user_seeks, s.avg_user_impact\nFROM sys.dm_db_missing_index_details d\nJOIN sys.dm_db_missing_index_groups g ON g.index_handle = d.index_handle\nJOIN sys.dm_db_missing_index_group_stats s ON s.group_handle = g.index_group_handle\nORDER BY s.user_seeks * s.avg_user_impact DESC;",
+            ),
+            (
+                "Index fragmentation",
+                "SELECT OBJECT_NAME(ips.object_id) AS [table], i.name AS [index],\n       ips.avg_fragmentation_in_percent, ips.page_count\nFROM sys.dm_db_index_physical_stats(DB_ID(), NULL, NULL, NULL, 'LIMITED') ips\nJOIN sys.indexes i ON i.object_id = ips.object_id AND i.index_id = ips.index_id\nWHERE ips.page_count > 100\nORDER BY ips.avg_fragmentation_in_percent DESC;",
+            ),
+            (
+                "Top queries by CPU",
+                "SELECT TOP (20) qs.total_worker_time / qs.execution_count AS avg_cpu_us,\n       qs.execution_count, LEFT(t.text, 200) AS query\nFROM sys.dm_exec_query_stats qs\nCROSS APPLY sys.dm_exec_sql_text(qs.sql_handle) t\nORDER BY avg_cpu_us DESC;",
+            ),
+            ("Kill a session", "KILL 55; -- the session_id from Running requests"),
+            (
+                "Create table",
+                "CREATE TABLE dbo.Example (\n    Id int IDENTITY(1, 1) PRIMARY KEY,\n    Name nvarchar(100) NOT NULL,\n    CreatedAt datetime2 NOT NULL DEFAULT SYSUTCDATETIME()\n);",
+            ),
+        ]
+    }
+
+    fn can_explain(&self) -> bool {
+        true
+    }
+
+    /// `SET SHOWPLAN_TEXT ON` on a connection of its own, closed afterwards,
+    /// so the setting can never stick to the shared one.
+    async fn explain(&self, database: Option<&str>, text: &str) -> Result<QueryResult> {
+        let db = pick_db(database, &self.default_db);
+        let mut client = self.connect().await?;
+        let mut rows = Vec::new();
+        let mut batches = vec![format!("USE {}", bracket(db)), "SET SHOWPLAN_TEXT ON".into()];
+        batches.extend(split_go(text).into_iter().map(str::to_string));
+        for sql in &batches {
+            let sets = client.simple_query(sql.as_str()).await?.into_results().await?;
+            rows.extend(sets.into_iter().flatten().map(|r| row_strings(&r)));
+        }
+        Ok(QueryResult::table(vec!["StmtText".into()], rows, usize::MAX))
     }
 
     fn builtin_actions(&self) -> Vec<ActionSpec> {

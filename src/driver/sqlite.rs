@@ -331,8 +331,36 @@ fn run(c: &Connection, text: &str, limit: usize) -> Result<QueryResult> {
 
 #[async_trait]
 impl Driver for Sqlite {
-    fn query_hint(&self) -> &'static str {
-        "SELECT * FROM sqlite_schema;   — Ctrl+Enter to run"
+    fn snippets(&self) -> Vec<(&'static str, &'static str)> {
+        vec![
+            (
+                "Tables and views",
+                "SELECT type, name, tbl_name\nFROM sqlite_schema\nWHERE name NOT LIKE 'sqlite_%'\nORDER BY type, name;",
+            ),
+            ("Columns of a table", "SELECT * FROM pragma_table_xinfo('table_name');"),
+            ("Indexes of a table", "SELECT * FROM pragma_index_list('table_name');"),
+            ("Foreign keys of a table", "SELECT * FROM pragma_foreign_key_list('table_name');"),
+            ("Integrity check", "PRAGMA integrity_check;"),
+            ("Journal mode", "PRAGMA journal_mode;"),
+            ("Turn on foreign keys", "PRAGMA foreign_keys = ON;"),
+            (
+                "Create table",
+                "CREATE TABLE example (\n    id INTEGER PRIMARY KEY,\n    name TEXT NOT NULL,\n    created_at TEXT NOT NULL DEFAULT (datetime('now'))\n) STRICT;",
+            ),
+            (
+                "Upsert",
+                "INSERT INTO example (id, name)\nVALUES (1, 'a')\nON CONFLICT (id) DO UPDATE SET name = excluded.name;",
+            ),
+        ]
+    }
+
+    fn can_explain(&self) -> bool {
+        true
+    }
+
+    async fn explain(&self, database: Option<&str>, text: &str) -> Result<QueryResult> {
+        self.execute(database, &format!("EXPLAIN QUERY PLAN {}", text.trim()))
+            .await
     }
 
     /// One connection with its attached schemas: there is no database to pick.
@@ -1045,6 +1073,11 @@ mod tests {
         anyhow::ensure!(!insert.contains("\"slug\""), "generated column skipped: {insert}");
         anyhow::ensure!(!d.properties(&[]).await?.is_empty());
         anyhow::ensure!(!d.properties(&roots[0].path).await?.is_empty());
+        let plan = d.explain(None, "SELECT * FROM book WHERE title = 'X'").await?;
+        anyhow::ensure!(
+            plan.rows.iter().flatten().any(|v| v.contains("book_title_idx")),
+            "{plan:?}"
+        );
         let words = d.completions(None).await?;
         anyhow::ensure!(
             words

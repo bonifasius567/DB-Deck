@@ -164,8 +164,34 @@ fn parse_command(text: &str) -> Result<Document> {
 
 #[async_trait]
 impl Driver for Mongo {
-    fn query_hint(&self) -> &'static str {
-        r#"{"find": "collection", "filter": {}, "limit": 50}   — a runCommand command as JSON, Ctrl+Enter"#
+    fn snippets(&self) -> Vec<(&'static str, &'static str)> {
+        vec![
+            (
+                "Find",
+                "{\"find\": \"collection\", \"filter\": {}, \"sort\": {\"_id\": -1}, \"limit\": 50}",
+            ),
+            ("Count", "{\"count\": \"collection\", \"query\": {}}"),
+            (
+                "Group and count",
+                "{\"aggregate\": \"collection\", \"pipeline\": [\n  {\"$group\": {\"_id\": \"$field\", \"n\": {\"$sum\": 1}}},\n  {\"$sort\": {\"n\": -1}}\n], \"cursor\": {}}",
+            ),
+            ("Distinct values", "{\"distinct\": \"collection\", \"key\": \"field\"}"),
+            (
+                "Insert",
+                "{\"insert\": \"collection\", \"documents\": [{\"name\": \"example\"}]}",
+            ),
+            (
+                "Update",
+                "{\"update\": \"collection\", \"updates\": [\n  {\"q\": {\"name\": \"example\"}, \"u\": {\"$set\": {\"field\": \"value\"}}}\n]}",
+            ),
+            (
+                "Create index",
+                "{\"createIndexes\": \"collection\", \"indexes\": [{\"key\": {\"field\": 1}, \"name\": \"field_1\"}]}",
+            ),
+            ("Database stats", "{\"dbStats\": 1, \"scale\": 1048576}"),
+            ("Current operations (admin)", "{\"currentOp\": 1, \"active\": true}"),
+            ("Server status", "{\"serverStatus\": 1}"),
+        ]
     }
 
     fn builtin_actions(&self) -> Vec<ActionSpec> {

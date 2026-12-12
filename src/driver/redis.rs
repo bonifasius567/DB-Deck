@@ -248,8 +248,18 @@ fn read_command(kind: &str, key: &str) -> String {
 
 #[async_trait]
 impl Driver for Redis {
-    fn query_hint(&self) -> &'static str {
-        "HGETALL user:1   — one command per line, Ctrl+Enter to run"
+    fn snippets(&self) -> Vec<(&'static str, &'static str)> {
+        vec![
+            ("Server info", "INFO server"),
+            ("Memory", "INFO memory"),
+            ("Number of keys", "DBSIZE"),
+            ("Scan keys", "SCAN 0 MATCH user:* COUNT 100"),
+            ("Inspect a key", "TYPE user:1\nTTL user:1\nMEMORY USAGE user:1"),
+            ("Read a hash", "HGETALL user:1"),
+            ("Set with expiry", "SET session:abc value EX 3600"),
+            ("Slow log", "SLOWLOG GET 10"),
+            ("Clients", "CLIENT LIST"),
+        ]
     }
 
     fn context_label(&self) -> Option<&'static str> {

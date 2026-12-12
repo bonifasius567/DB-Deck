@@ -161,8 +161,14 @@ fn num<T: std::str::FromStr>(args: &[String], i: usize, default: T) -> Result<T>
 
 #[async_trait]
 impl Driver for Kafka {
-    fn query_hint(&self) -> &'static str {
-        "topics | describe <topic> | consume <topic> [n] | produce <topic> <value> [key] — Ctrl+Enter"
+    fn snippets(&self) -> Vec<(&'static str, &'static str)> {
+        vec![
+            ("List topics", "topics"),
+            ("Describe a topic", "describe my-topic"),
+            ("Read 20 messages", "consume my-topic 20"),
+            ("Send a message", "produce my-topic \"hello\" key-1"),
+            ("Create a topic", "create-topic my-topic 3 1"),
+        ]
     }
 
     fn context_label(&self) -> Option<&'static str> {

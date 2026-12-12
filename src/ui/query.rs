@@ -9,6 +9,8 @@ use gtk::{gdk, gio, glib};
 
 use super::editor::Editor;
 use super::{Ctx, dim_label, icon_button};
+use crate::beautify;
+use crate::completion::Syntax;
 use crate::model::QueryResult;
 use crate::runtime;
 
@@ -19,6 +21,8 @@ pub struct QueryPage {
     /// Database (or Redis db index) the editor runs against.
     db: DbPicker,
     run_button: gtk::Button,
+    #[cfg_attr(not(debug_assertions), allow(dead_code))]
+    snippets: gtk::MenuButton,
     spinner: gtk::Spinner,
     status: gtk::Label,
     result_stack: gtk::Stack,
@@ -45,11 +49,62 @@ impl QueryPage {
             bar.append(&db.dropdown);
         }
 
-        let hint = dim_label(ctx.driver.query_hint());
-        hint.set_hexpand(true);
-        hint.set_ellipsize(gtk::pango::EllipsizeMode::End);
-        hint.set_margin_start(6);
-        bar.append(&hint);
+        // ── tools ───────────────────────────────────────────────
+        let syntax = ctx.driver.syntax();
+        let tools = gtk::Box::new(gtk::Orientation::Horizontal, 2);
+        tools.set_margin_start(6);
+        let snippets = gtk::MenuButton::builder()
+            .label("Snippets")
+            .tooltip_text("Insert a ready-made query")
+            .build();
+        snippets.add_css_class("flat");
+        let snippet_list = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        let popover = gtk::Popover::builder()
+            .child(
+                &gtk::ScrolledWindow::builder()
+                    .child(&snippet_list)
+                    .hscrollbar_policy(gtk::PolicyType::Never)
+                    .propagate_natural_height(true)
+                    .max_content_height(420)
+                    .build(),
+            )
+            .build();
+        popover.add_css_class("menu");
+        snippets.set_popover(Some(&popover));
+        snippets.set_visible(!ctx.driver.snippets().is_empty());
+        let beautify_button = gtk::Button::builder()
+            .label("Beautify")
+            .tooltip_text("Format the selection or the whole query (Ctrl+Shift+F)")
+            .visible(beautify::can_beautify(syntax))
+            .build();
+        let comment_button = gtk::Button::builder()
+            .label("Comment")
+            .tooltip_text("Comment or uncomment the selected lines (Ctrl+/)")
+            .visible(beautify::comment_prefix(syntax).is_some())
+            .build();
+        let explain_button = gtk::Button::builder()
+            .label("Explain")
+            .tooltip_text("Show the query plan of the selection or the whole query, without running it")
+            .visible(ctx.driver.can_explain())
+            .build();
+        for b in [&beautify_button, &comment_button, &explain_button] {
+            b.add_css_class("flat");
+        }
+        tools.append(&snippets);
+        tools.append(&beautify_button);
+        tools.append(&comment_button);
+        tools.append(&explain_button);
+        bar.append(&tools);
+
+        let spacer = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+        spacer.set_hexpand(true);
+        bar.append(&spacer);
+        let open_button = icon_button("document-open-symbolic", "Open a query file (Ctrl+O)");
+        let save_button = icon_button("document-save-symbolic", "Save the query to a file (Ctrl+S)");
+        let clear_button = icon_button("edit-clear-all-symbolic", "Clear the editor");
+        bar.append(&open_button);
+        bar.append(&save_button);
+        bar.append(&clear_button);
 
         let spinner = gtk::Spinner::new();
         bar.append(&spinner);
@@ -117,6 +172,7 @@ impl QueryPage {
             code,
             db,
             run_button,
+            snippets: snippets.clone(),
             spinner,
             status,
             result_stack,
@@ -129,6 +185,32 @@ impl QueryPage {
 
         let t = this.clone();
         this.run_button.connect_clicked(move |_| t.run());
+        for (label, text) in this.ctx.driver.snippets() {
+            let item = gtk::Button::builder().build();
+            item.add_css_class("flat");
+            item.set_child(Some(&gtk::Label::builder().label(label).xalign(0.0).build()));
+            let (t, popover) = (this.clone(), popover.clone());
+            item.connect_clicked(move |_| {
+                popover.popdown();
+                t.insert_snippet(text);
+            });
+            snippet_list.append(&item);
+        }
+        let t = this.clone();
+        beautify_button.connect_clicked(move |_| t.beautify());
+        let t = this.clone();
+        comment_button.connect_clicked(move |_| t.toggle_comment());
+        let t = this.clone();
+        explain_button.connect_clicked(move |_| t.explain());
+        let t = this.clone();
+        open_button.connect_clicked(move |_| t.open_file());
+        let t = this.clone();
+        save_button.connect_clicked(move |_| t.save_file());
+        let t = this.clone();
+        clear_button.connect_clicked(move |_| {
+            t.code.buffer.set_text("");
+            t.code.view.grab_focus();
+        });
         // Suggestions follow the chosen database.
         let weak = Rc::downgrade(&this);
         this.db.dropdown.connect_selected_notify(move |_| {
@@ -150,7 +232,16 @@ impl QueryPage {
                 t.run();
                 return glib::Propagation::Stop;
             }
-            glib::Propagation::Proceed
+            let ctrl = mods.contains(gdk::ModifierType::CONTROL_MASK);
+            let shift = mods.contains(gdk::ModifierType::SHIFT_MASK);
+            match key.to_lower() {
+                gdk::Key::f if ctrl && shift => t.beautify(),
+                gdk::Key::slash if ctrl => t.toggle_comment(),
+                gdk::Key::o if ctrl && !shift => t.open_file(),
+                gdk::Key::s if ctrl && !shift => t.save_file(),
+                _ => return glib::Propagation::Proceed,
+            }
+            glib::Propagation::Stop
         });
         editor.add_controller(keys);
 
@@ -247,6 +338,18 @@ impl QueryPage {
             .place_cursor(&self.code.buffer.start_iter());
     }
 
+    /// Debug helper: use a toolbar tool (`DBDECK_TOOL`).
+    #[cfg(debug_assertions)]
+    pub fn debug_tool(self: &Rc<Self>, tool: &str) {
+        match tool {
+            "beautify" => self.beautify(),
+            "comment" => self.toggle_comment(),
+            "explain" => self.explain(),
+            "snippets" => self.snippets.popup(),
+            other => eprintln!("dbdeck: unknown DBDECK_TOOL {other}"),
+        }
+    }
+
     /// Debug helper: put the cursor at character `offset` and open the suggestion popup.
     #[cfg(debug_assertions)]
     pub fn show_completion_at(&self, offset: i32) {
@@ -271,30 +374,49 @@ impl QueryPage {
         self.run();
     }
 
+    /// The selected text, or the whole editor when nothing is selected.
+    fn selected_text(&self) -> String {
+        match self.code.buffer.selection_bounds() {
+            Some((a, b)) => self.code.buffer.text(&a, &b, false).to_string(),
+            None => self.text(),
+        }
+    }
+
     /// Run the selection if there is one, else the whole editor.
     pub fn run(self: &Rc<Self>) {
+        self.start(false);
+    }
+
+    /// Show the query plan of the selection or the whole editor.
+    pub fn explain(self: &Rc<Self>) {
+        self.start(true);
+    }
+
+    fn start(self: &Rc<Self>, explain: bool) {
         if self.running.get() {
             return;
         }
-        let text = match self.code.buffer.selection_bounds() {
-            Some((a, b)) => self.code.buffer.text(&a, &b, false).to_string(),
-            None => self.text(),
-        };
+        let text = self.selected_text();
         if text.trim().is_empty() {
             return;
         }
         self.running.set(true);
         self.run_button.set_sensitive(false);
         self.spinner.start();
-        self.status.set_text("Running…");
-        let changes_schema = changes_schema(self.ctx.driver.syntax(), &text);
+        self.status
+            .set_text(if explain { "Explaining…" } else { "Running…" });
+        let changes_schema = !explain && changes_schema(self.ctx.driver.syntax(), &text);
         let driver = self.ctx.driver.clone();
         let db = self.current_db();
         let this = self.clone();
         runtime::spawn(
             async move {
                 let start = Instant::now();
-                let r = driver.execute(db.as_deref(), &text).await;
+                let r = if explain {
+                    driver.explain(db.as_deref(), &text).await
+                } else {
+                    driver.execute(db.as_deref(), &text).await
+                };
                 (r, start.elapsed())
             },
             move |(result, elapsed)| {
@@ -313,6 +435,147 @@ impl QueryPage {
                 }
             },
         );
+    }
+
+    /// Replace the selection (or everything) with `f(text)`, as one undo step.
+    fn transform(&self, f: impl FnOnce(&str) -> anyhow::Result<String>) {
+        let buffer = &self.code.buffer;
+        let (mut start, mut end) = buffer
+            .selection_bounds()
+            .unwrap_or_else(|| buffer.bounds());
+        let had_selection = buffer.has_selection();
+        let text = buffer.text(&start, &end, false).to_string();
+        if text.trim().is_empty() {
+            return;
+        }
+        match f(&text) {
+            Ok(new) if new != text => {
+                let offset = start.offset();
+                buffer.begin_user_action();
+                buffer.delete(&mut start, &mut end);
+                buffer.insert(&mut start, &new);
+                buffer.end_user_action();
+                if had_selection {
+                    let a = buffer.iter_at_offset(offset);
+                    let b = buffer.iter_at_offset(offset + new.chars().count() as i32);
+                    buffer.select_range(&a, &b);
+                }
+            }
+            Ok(_) => {}
+            Err(e) => self.ctx.toast(format!("{e:#}")),
+        }
+    }
+
+    fn beautify(&self) {
+        let syntax = self.ctx.driver.syntax();
+        if beautify::can_beautify(syntax) {
+            self.transform(|t| beautify::beautify(syntax, t));
+        }
+    }
+
+    /// Comment or uncomment the lines the selection touches (or the cursor's line).
+    fn toggle_comment(&self) {
+        let Some(prefix) = beautify::comment_prefix(self.ctx.driver.syntax()) else {
+            return;
+        };
+        let buffer = &self.code.buffer;
+        let (mut a, mut b) = buffer.selection_bounds().unwrap_or_else(|| {
+            let i = buffer.iter_at_mark(&buffer.get_insert());
+            (i, i)
+        });
+        // A selection ending at the start of a line does not include that line.
+        if b.starts_line() && b.offset() > a.offset() {
+            b.backward_char();
+        }
+        a.set_line_offset(0);
+        if !b.ends_line() {
+            b.forward_to_line_end();
+        }
+        buffer.select_range(&a, &b);
+        self.transform(|t| Ok(beautify::toggle_comment(t, prefix)));
+    }
+
+    /// Insert a snippet after the current text and select it, so Run runs just it.
+    fn insert_snippet(&self, text: &str) {
+        let buffer = &self.code.buffer;
+        let mut end = buffer.end_iter();
+        let existing = buffer.text(&buffer.start_iter(), &end, false);
+        let sep = match existing.as_str() {
+            "" => "",
+            t if t.ends_with("\n\n") => "",
+            t if t.ends_with('\n') => "\n",
+            _ => "\n\n",
+        };
+        buffer.begin_user_action();
+        buffer.insert(&mut end, sep);
+        let start = end.offset();
+        buffer.insert(&mut end, text);
+        buffer.end_user_action();
+        let a = buffer.iter_at_offset(start);
+        buffer.select_range(&a, &buffer.end_iter());
+        self.code.view.scroll_to_iter(&mut buffer.end_iter(), 0.0, false, 0.0, 0.0);
+        self.code.view.grab_focus();
+    }
+
+    fn file_extension(&self) -> &'static str {
+        match self.ctx.driver.syntax() {
+            Syntax::Mongo => "json",
+            s if s.is_sql() => "sql",
+            _ => "txt",
+        }
+    }
+
+    fn open_file(self: &Rc<Self>) {
+        let picker = gtk::FileDialog::builder()
+            .title("Open Query")
+            .modal(true)
+            .build();
+        let filter = gtk::FileFilter::new();
+        filter.set_name(Some("Query files"));
+        filter.add_suffix(self.file_extension());
+        filter.add_suffix("txt");
+        let all = gtk::FileFilter::new();
+        all.set_name(Some("All files"));
+        all.add_pattern("*");
+        let filters = gio::ListStore::new::<gtk::FileFilter>();
+        filters.append(&filter);
+        filters.append(&all);
+        picker.set_filters(Some(&filters));
+        let (t, window) = (self.clone(), self.ctx.window());
+        glib::spawn_future_local(async move {
+            let Ok(Some(path)) = picker.open_future(window.as_ref()).await.map(|f| f.path())
+            else {
+                return;
+            };
+            match std::fs::read_to_string(&path) {
+                Ok(text) => {
+                    t.code.buffer.begin_user_action();
+                    t.code.buffer.set_text(&text);
+                    t.code.buffer.end_user_action();
+                    t.code.buffer.place_cursor(&t.code.buffer.start_iter());
+                    t.ctx.toast(format!("Opened {}", path.display()));
+                }
+                Err(e) => t.ctx.error(&anyhow::Error::from(e).context(format!("reading {}", path.display()))),
+            }
+        });
+    }
+
+    fn save_file(self: &Rc<Self>) {
+        let text = self.text();
+        if text.trim().is_empty() {
+            self.ctx.toast("The editor is empty");
+            return;
+        }
+        let name = format!("{}-query.{}", self.ctx.conn.id, self.file_extension());
+        let t = self.clone();
+        glib::spawn_future_local(async move {
+            if let Some(path) = super::actions::ask_save_path(&t.ctx, &name).await {
+                match std::fs::write(&path, text) {
+                    Ok(()) => t.ctx.toast(format!("Saved: {}", path.display())),
+                    Err(e) => t.ctx.error(&e.into()),
+                }
+            }
+        });
     }
 
     fn show_error(&self, e: &anyhow::Error, elapsed: Duration) {
