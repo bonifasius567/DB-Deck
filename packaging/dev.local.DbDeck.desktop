@@ -1,0 +1,9 @@
+[Desktop Entry]
+Name=DB Deck
+Comment=Kelola database lokal di pod Podman
+Exec=dbdeck
+Icon=drive-harddisk
+Terminal=false
+Type=Application
+Categories=Development;Database;GTK;
+StartupNotify=true

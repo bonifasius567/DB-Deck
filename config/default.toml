@@ -1,0 +1,164 @@
+# DB Deck — konfigurasi koneksi
+#
+# File ini disalin ke ~/.config/dbdeck/config.toml saat aplikasi pertama kali jalan.
+# Edit file di ~/.config/dbdeck/, lalu pilih "Muat ulang konfigurasi" di menu aplikasi.
+#
+# Nilai string boleh memakai ${NAMA_VAR}: diambil dari env_file, lalu dari environment.
+# Jangan tulis password langsung di sini kalau file ini akan dibagikan.
+#
+# Opsional per koneksi: icon = "nama-ikon-symbolic", builtin_actions = false (sembunyikan aksi bawaan),
+# options = { ... } (opsi khusus driver: auth_source untuk MongoDB, brokers = [..] untuk Kafka).
+#
+# Jenis (kind) yang didukung: postgres, sqlserver, mongodb, redis, kafka, none (hanya kontrol pod).
+#
+# Tiap koneksi bisa punya:
+#   [[connection.snippet]]  label, text            -> muncul di menu Snippet pada tab Query
+#   [[connection.action]]   label, description, type, command, database, danger, output
+#       type   = "query" (dijalankan lewat driver, hasil di tab Query)
+#                "exec"  (podman exec ke `container`, lewat sh -c)
+#                "host"  (sh -c di komputer ini)
+#       output = "show" (dialog / tab Query), "save" (simpan ke file), "toast" (notifikasi singkat)
+#       danger = true   -> minta konfirmasi dulu
+#       extension       -> ekstensi file saran untuk output = "save"
+#       {{nama}} di command -> ditanyakan saat aksi dijalankan
+
+env_file = "~/Documents/local-db/.env"
+
+[ui]
+poll_seconds = 5     # interval cek status pod
+row_limit = 500      # batas baris hasil query yang ditampilkan
+log_lines = 300      # jumlah baris log container
+
+# ───────────────────────────── PostgreSQL ─────────────────────────────
+[[connection]]
+id = "postgres"
+name = "PostgreSQL"
+kind = "postgres"
+host = "127.0.0.1"
+port = 5432
+user = "${POSTGRES_USER}"
+password = "${POSTGRES_PASSWORD}"
+database = "postgres"
+pod = "postgres"
+container = "postgres-server"
+
+[[connection.snippet]]
+label = "Tabel terbesar"
+text = """
+SELECT schemaname, relname, pg_size_pretty(pg_total_relation_size(relid)) AS size
+FROM pg_catalog.pg_statio_user_tables
+ORDER BY pg_total_relation_size(relid) DESC
+LIMIT 20"""
+
+[[connection.snippet]]
+label = "Lock aktif"
+text = "SELECT pid, mode, granted, relation::regclass FROM pg_locks WHERE relation IS NOT NULL"
+
+[[connection.action]]
+label = "Backup semua database"
+description = "pg_dumpall di dalam container, hasil disimpan ke file .sql"
+type = "exec"
+command = "pg_dumpall -U ${POSTGRES_USER}"
+output = "save"
+extension = "sql"
+
+[[connection.action]]
+label = "Backup satu database"
+description = "pg_dump {{database}} ke file .sql"
+type = "exec"
+command = "pg_dump -U ${POSTGRES_USER} {{database}}"
+output = "save"
+extension = "sql"
+
+# ───────────────────────────── SQL Server ─────────────────────────────
+[[connection]]
+id = "sqlserver"
+name = "SQL Server"
+kind = "sqlserver"
+host = "127.0.0.1"
+port = 1433
+user = "sa"
+password = "${MSSQL_SA_PASSWORD}"
+database = "master"
+pod = "sqlserver"
+container = "sqlserver-server"
+
+[[connection.snippet]]
+label = "Job/proses yang memblokir"
+text = """
+SELECT session_id, blocking_session_id, wait_type, wait_time, DB_NAME(database_id) AS db
+FROM sys.dm_exec_requests WHERE blocking_session_id <> 0"""
+
+[[connection.action]]
+label = "Daftar file backup"
+description = "ls /var/opt/mssql/data/*.bak di container"
+type = "exec"
+command = "ls -lh /var/opt/mssql/data/*.bak 2>/dev/null || echo 'Belum ada file .bak'"
+
+# ───────────────────────────── MongoDB ─────────────────────────────
+[[connection]]
+id = "mongodb"
+name = "MongoDB"
+kind = "mongodb"
+host = "127.0.0.1"
+port = 27017
+user = "${MONGO_USER}"
+password = "${MONGO_PASSWORD}"
+database = "admin"
+pod = "mongodb"
+container = "mongodb-server"
+options = { auth_source = "admin" }
+
+[[connection.snippet]]
+label = "Status replikasi / server"
+text = '{"hello": 1}'
+
+[[connection.action]]
+label = "Backup (mongodump --archive)"
+description = "mongodump semua database ke satu file archive"
+type = "exec"
+command = "mongodump --quiet --archive -u ${MONGO_USER} -p ${MONGO_PASSWORD} --authenticationDatabase admin"
+output = "save"
+extension = "archive"
+
+# ───────────────────────────── Redis ─────────────────────────────
+[[connection]]
+id = "redis"
+name = "Redis"
+kind = "redis"
+host = "127.0.0.1"
+port = 6379
+database = "0"
+pod = "redis"
+container = "redis-server"
+
+[[connection.snippet]]
+label = "Key dengan TTL"
+text = "SCAN 0 COUNT 100"
+
+[[connection.action]]
+label = "Rewrite AOF"
+description = "BGREWRITEAOF untuk merapikan file append-only"
+type = "query"
+command = "BGREWRITEAOF"
+output = "toast"
+
+# ───────────────────────────── Kafka ─────────────────────────────
+[[connection]]
+id = "kafka"
+name = "Kafka"
+kind = "kafka"
+host = "127.0.0.1"
+port = 9092
+pod = "kafka"
+container = "kafka-server"
+
+[[connection.snippet]]
+label = "Daftar topic"
+text = "topics"
+
+[[connection.action]]
+label = "Consumer groups"
+description = "kafka-consumer-groups.sh --list di dalam container"
+type = "exec"
+command = "/opt/kafka/bin/kafka-consumer-groups.sh --bootstrap-server localhost:9092 --list"

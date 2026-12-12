@@ -1,0 +1,46 @@
+/* DB Deck default styles.
+ * Override anything here in ~/.config/dbdeck/style.css (loaded after this file),
+ * then use "Muat ulang konfigurasi" (Ctrl+R). */
+
+.status-dot {
+  font-size: 11px;
+  min-width: 14px;
+}
+.status-dot.running  { color: var(--success-color); }
+.status-dot.degraded { color: var(--warning-color); }
+.status-dot.stopped  { color: var(--warning-color); opacity: 0.8; }
+.status-dot.missing  { color: var(--error-color); }
+
+.status-pill {
+  padding: 2px 10px;
+  border-radius: 999px;
+  font-size: 0.9em;
+  font-weight: bold;
+  background: alpha(currentColor, 0.08);
+}
+.status-pill.running  { color: var(--success-color); }
+.status-pill.degraded,
+.status-pill.stopped  { color: var(--warning-color); }
+.status-pill.missing  { color: var(--error-color); }
+
+/* Query editor and result grid */
+.query-editor {
+  font-size: 1.02em;
+}
+.data-table label.cell {
+  font-family: monospace;
+  font-size: 0.95em;
+}
+.data-table label.null {
+  opacity: 0.45;
+  font-style: italic;
+}
+.log-view {
+  font-size: 0.92em;
+}
+.error-text {
+  color: var(--error-color);
+}
+.toolbar-row {
+  padding: 6px 10px;
+}
