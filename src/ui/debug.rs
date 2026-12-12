@@ -2,7 +2,8 @@
 //!
 //! `DBDECK_OPEN=<connection id>`  select (and expand) a connection in the tree
 //! `DBDECK_EXPAND=<a/b/c>`  expand down to the node with path keys a, b, c and select it
-//! `DBDECK_TAB=<query|properties|maintenance|logs>`  open a tab for the selected node
+//! `DBDECK_TAB=<query|properties|maintenance|logs|export|import>`  open a tab (or the
+//!   Export / Import dialog) for the selected node
 //! `DBDECK_QUERY=<text>`  open a Query tab for the connection and run text
 //! `DBDECK_COMPLETE=<text>`  open a Query tab with text (not run) and show the
 //!   suggestion popup at `‸` in the text (or at its end)
@@ -45,6 +46,18 @@ pub fn autopilot(win: &Rc<Window>) {
                     Some("properties") => w.tabs.open_properties(&ti.ctx, &ti.node),
                     Some("maintenance") => w.tabs.open_maintenance(&ti.ctx),
                     Some("logs") => w.tabs.open_logs(&ti.ctx),
+                    Some(t @ ("export" | "import")) => {
+                        let db = ti
+                            .ctx
+                            .driver
+                            .context_of(&ti.node.path)
+                            .unwrap_or_else(|| ti.node.label.clone());
+                        if t == "export" {
+                            super::transfer::present_export(&ti.ctx, &db);
+                        } else {
+                            super::transfer::present_import(&ti.ctx, Some(&db), Rc::new(|| {}));
+                        }
+                    }
                     Some("query") => {
                         let db = ti.ctx.driver.context_of(&ti.node.path);
                         w.tabs.open_query(&ti.ctx, db, "", false, None);

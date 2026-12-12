@@ -11,6 +11,7 @@ pub mod maintenance;
 pub mod properties;
 pub mod query;
 pub mod tabs;
+pub mod transfer;
 pub mod window;
 
 use std::rc::Rc;

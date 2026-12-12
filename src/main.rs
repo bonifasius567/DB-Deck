@@ -7,6 +7,7 @@ mod driver;
 mod model;
 mod podman;
 mod runtime;
+mod transfer;
 mod ui;
 
 use adw::prelude::*;

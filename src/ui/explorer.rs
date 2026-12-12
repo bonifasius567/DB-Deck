@@ -356,14 +356,7 @@ impl Explorer {
 
     /// Reload the children of a row (expanding it if needed).
     fn refresh(&self, row: &gtk::TreeListRow) {
-        let Some(ti) = tree_item(row) else { return };
-        if !row.is_expandable() {
-            return;
-        }
-        match row.children().and_downcast::<gio::ListStore>() {
-            Some(store) if row.is_expanded() => fill(&store, &ti.ctx, &ti.node),
-            _ => row.set_expanded(true),
-        }
+        refresh_row(row);
     }
 
     /// Drop the server connections and collapse the connection's subtree.
@@ -513,6 +506,36 @@ impl Explorer {
             Box::new(|t, ti, _, _| t.tabs.open_maintenance(&ti.ctx)),
         );
         add(
+            "export",
+            None,
+            Box::new(|_, ti, _, _| {
+                let db = ti
+                    .ctx
+                    .driver
+                    .context_of(&ti.node.path)
+                    .unwrap_or_else(|| ti.node.label.clone());
+                super::transfer::present_export(&ti.ctx, &db);
+            }),
+        );
+        add(
+            "import",
+            None,
+            Box::new(|_, ti, row, _| {
+                let db = (ti.node.kind == NodeKind::Database).then(|| {
+                    ti.ctx
+                        .driver
+                        .context_of(&ti.node.path)
+                        .unwrap_or_else(|| ti.node.label.clone())
+                });
+                let conn_row = connection_row(&row);
+                super::transfer::present_import(
+                    &ti.ctx,
+                    db.as_deref(),
+                    Rc::new(move || refresh_row(&conn_row)),
+                );
+            }),
+        );
+        add(
             "edit-config",
             None,
             Box::new(|t, _, _, _| {
@@ -564,6 +587,27 @@ fn tree_item(row: &gtk::TreeListRow) -> Option<TreeItem> {
 }
 
 /// Fill `store` from `Driver::browse` in the background, showing "Loading…" meanwhile.
+/// Reload the children of a row (expanding it if needed).
+fn refresh_row(row: &gtk::TreeListRow) {
+    let Some(ti) = tree_item(row) else { return };
+    if !row.is_expandable() {
+        return;
+    }
+    match row.children().and_downcast::<gio::ListStore>() {
+        Some(store) if row.is_expanded() => fill(&store, &ti.ctx, &ti.node),
+        _ => row.set_expanded(true),
+    }
+}
+
+/// The connection row a row belongs to.
+fn connection_row(row: &gtk::TreeListRow) -> gtk::TreeListRow {
+    let mut r = row.clone();
+    while let Some(p) = r.parent() {
+        r = p;
+    }
+    r
+}
+
 fn fill(store: &gio::ListStore, ctx: &Rc<Ctx>, node: &Node) {
     let item = |n: Node| {
         glib::BoxedAnyObject::new(TreeItem {
@@ -699,6 +743,17 @@ fn menu_for(ti: &TreeItem, row: &gtk::TreeListRow) -> gio::Menu {
         misc.append(Some("Refresh"), Some("tree.refresh"));
     }
     menu.append_section(None, &misc);
+
+    if !crate::transfer::Format::for_kind(&ti.ctx.conn.kind).is_empty()
+        && matches!(node.kind, K::Connection | K::Database)
+    {
+        let data = gio::Menu::new();
+        if node.kind == K::Database {
+            data.append(Some("Export…"), Some("tree.export"));
+        }
+        data.append(Some("Import…"), Some("tree.import"));
+        menu.append_section(None, &data);
+    }
 
     if node.kind == K::Connection {
         let conn = gio::Menu::new();

@@ -86,6 +86,12 @@ pub trait Driver: Send + Sync {
         Ok(Vec::new())
     }
 
+    /// A script that recreates `database` (schema and data) in an empty
+    /// database, for Export as SQL when the server has no dump tool.
+    async fn script_database(&self, _database: &str) -> Result<String> {
+        bail!("exporting as a SQL script is not supported for this database")
+    }
+
     /// Run text typed in the Query tab. `database` is the context field (may be empty).
     async fn execute(&self, database: Option<&str>, text: &str) -> Result<QueryResult>;
 

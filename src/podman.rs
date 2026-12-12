@@ -157,3 +157,108 @@ async fn run(cmd: &mut Command) -> Result<CommandOutput> {
         stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
     })
 }
+
+/// `podman exec [-i] [-u user] -e NAME... <container> argv...`.
+///
+/// Values in `env` reach the container through podman's own environment
+/// (`-e NAME` without a value), so secrets never appear on a command line.
+/// stdin comes from `input` (or nothing); stdout goes to `output`, written to
+/// a temporary file first and renamed on success (or is returned as text).
+/// A non-zero exit becomes an error carrying stderr.
+pub async fn exec_io(
+    container: &str,
+    user: Option<&str>,
+    argv: &[&str],
+    env: &[(&str, &str)],
+    input: Option<&std::path::Path>,
+    output: Option<&std::path::Path>,
+) -> Result<String> {
+    let mut cmd = Command::new("podman");
+    cmd.arg("exec");
+    if input.is_some() {
+        cmd.arg("-i");
+    }
+    if let Some(u) = user {
+        cmd.args(["-u", u]);
+    }
+    for (name, value) in env {
+        cmd.args(["-e", name]);
+        cmd.env(name, value);
+    }
+    cmd.arg(container).args(argv);
+    cmd.stdin(match input {
+        Some(p) => Stdio::from(
+            std::fs::File::open(p).map_err(|e| anyhow::anyhow!("opening {}: {e}", p.display()))?,
+        ),
+        None => Stdio::null(),
+    });
+    let tmp = output.map(|p| {
+        let mut name = p.file_name().unwrap_or_default().to_os_string();
+        name.push(".part");
+        p.with_file_name(name)
+    });
+    cmd.stdout(match &tmp {
+        Some(t) => Stdio::from(
+            std::fs::File::create(t)
+                .map_err(|e| anyhow::anyhow!("creating {}: {e}", t.display()))?,
+        ),
+        None => Stdio::piped(),
+    });
+    cmd.stderr(Stdio::piped());
+    // Not `output()`: it would replace the file redirections with pipes.
+    let out = cmd.spawn()?.wait_with_output().await?;
+    let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+    if !out.status.success() {
+        if let Some(t) = &tmp {
+            let _ = std::fs::remove_file(t);
+        }
+        bail!(
+            "{} failed ({}): {}",
+            argv.first().copied().unwrap_or("command"),
+            out.status,
+            if stderr.is_empty() {
+                "no error output"
+            } else {
+                &stderr
+            }
+        );
+    }
+    if let (Some(t), Some(p)) = (&tmp, output) {
+        std::fs::rename(t, p).map_err(|e| anyhow::anyhow!("saving {}: {e}", p.display()))?;
+    }
+    let mut text = String::from_utf8_lossy(&out.stdout).into_owned();
+    if !stderr.is_empty() {
+        text.push_str(&stderr);
+    }
+    Ok(text)
+}
+
+/// `podman cp <container>:<path> <dest>`.
+pub async fn copy_out(container: &str, path: &str, dest: &std::path::Path) -> Result<()> {
+    let out = Command::new("podman")
+        .arg("cp")
+        .arg(format!("{container}:{path}"))
+        .arg(dest)
+        .stdin(Stdio::null())
+        .output()
+        .await?;
+    if !out.status.success() {
+        bail!("podman cp: {}", String::from_utf8_lossy(&out.stderr).trim());
+    }
+    Ok(())
+}
+
+/// `podman cp <src> <container>:<path>`.
+pub async fn copy_in(src: &std::path::Path, container: &str, path: &str) -> Result<()> {
+    let out = Command::new("podman")
+        .arg("cp")
+        .arg(src)
+        .arg(format!("{container}:{path}"))
+        .stdin(Stdio::null())
+        .output()
+        .await?;
+    if !out.status.success() {
+        bail!("podman cp: {}", String::from_utf8_lossy(&out.stderr).trim());
+    }
+    Ok(())
+}
