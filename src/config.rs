@@ -99,13 +99,19 @@ impl Connection {
             "mongodb" | "mongo" => "x-office-document-symbolic",
             "redis" | "valkey" => "media-flash-symbolic",
             "kafka" => "mail-send-receive-symbolic",
-            "postgres" | "postgresql" | "sqlserver" | "mssql" => "drive-harddisk-symbolic",
+            "postgres" | "postgresql" | "sqlserver" | "mssql" | "mysql" | "mariadb" => {
+                "drive-harddisk-symbolic"
+            }
+            "sqlite" | "sqlite3" => "text-x-generic-symbolic",
             _ => "network-server-symbolic",
         }
         .into()
     }
 
     pub fn address(&self) -> String {
+        if matches!(self.kind.as_str(), "sqlite" | "sqlite3") {
+            return self.database.clone().unwrap_or_default();
+        }
         format!("{}:{}", self.host, self.port)
     }
 }
@@ -251,6 +257,7 @@ pub fn default_port(kind: &str) -> u16 {
     match kind {
         "postgres" | "postgresql" => 5432,
         "sqlserver" | "mssql" => 1433,
+        "mysql" | "mariadb" => 3306,
         "mongodb" | "mongo" => 27017,
         "redis" | "valkey" => 6379,
         "kafka" => 9092,

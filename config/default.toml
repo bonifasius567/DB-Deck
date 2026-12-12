@@ -9,7 +9,8 @@
 # Optional per connection: icon = "some-icon-symbolic", builtin_actions = false (hide the built-in actions),
 # options = { ... } (driver-specific options: auth_source for MongoDB, brokers = [..] for Kafka).
 #
-# Supported kinds: postgres, sqlserver, mongodb, redis, kafka, none (pod control only).
+# Supported kinds: postgres, sqlserver, mysql (also MariaDB), sqlite, mongodb, redis, kafka,
+# none (pod control only).
 #
 # Each connection can have:
 #   [[connection.action]]   label, description, type, command, database, danger, output
@@ -131,3 +132,23 @@ label = "Consumer groups"
 description = "kafka-consumer-groups.sh --list inside the container"
 type = "exec"
 command = "/opt/kafka/bin/kafka-consumer-groups.sh --bootstrap-server localhost:9092 --list"
+
+# ───────────────────────────── MySQL / MariaDB (example) ─────────────────────────────
+# [[connection]]
+# id = "mysql"
+# name = "MySQL"
+# kind = "mysql"              # or "mariadb"
+# host = "127.0.0.1"
+# port = 3306
+# user = "${MYSQL_USER}"
+# password = "${MYSQL_PASSWORD}"
+# database = "app"            # optional default database
+# pod = "mysql"
+# container = "mysql-server"
+
+# ───────────────────────────── SQLite (example) ─────────────────────────────
+# [[connection]]
+# id = "sqlite-app"
+# name = "SQLite (app.db)"
+# kind = "sqlite"
+# database = "~/data/app.db"  # the database file; created if it does not exist

@@ -16,8 +16,10 @@ use crate::model::{ActionSpec, Node, Preview, PropSection, QueryResult, ScriptKi
 
 mod kafka;
 mod mongodb;
+mod mysql;
 mod postgres;
 mod redis;
+mod sqlite;
 mod sqlserver;
 
 /// Everything the UI needs from a database. Implementations connect lazily
@@ -104,6 +106,8 @@ pub fn create(conn: &Connection, ui: &UiConfig) -> Arc<dyn Driver> {
     match conn.kind.as_str() {
         "postgres" | "postgresql" => Arc::new(postgres::Postgres::new(conn, limit)),
         "sqlserver" | "mssql" => Arc::new(sqlserver::SqlServer::new(conn, limit)),
+        "mysql" | "mariadb" => Arc::new(mysql::MySql::new(conn, limit)),
+        "sqlite" | "sqlite3" => Arc::new(sqlite::Sqlite::new(conn, limit)),
         "mongodb" | "mongo" => Arc::new(mongodb::Mongo::new(conn, limit)),
         "redis" | "valkey" => Arc::new(redis::Redis::new(conn, limit)),
         "kafka" => Arc::new(kafka::Kafka::new(conn, limit)),

@@ -11,9 +11,11 @@ use crate::config::{self, NewConnection};
 use crate::{driver, runtime};
 
 /// (config kind, label shown in the dropdown)
-const KINDS: [(&str, &str); 6] = [
+const KINDS: [(&str, &str); 8] = [
     ("postgres", "PostgreSQL"),
     ("sqlserver", "SQL Server"),
+    ("mysql", "MySQL / MariaDB"),
+    ("sqlite", "SQLite (file)"),
     ("mongodb", "MongoDB"),
     ("redis", "Redis"),
     ("kafka", "Kafka"),
@@ -303,6 +305,8 @@ fn canonical_kind(kind: &str) -> String {
         "mssql" => "sqlserver",
         "mongo" => "mongodb",
         "valkey" => "redis",
+        "mariadb" => "mysql",
+        "sqlite3" => "sqlite",
         other => other,
     }
     .to_string()
@@ -330,15 +334,18 @@ impl Form {
             self.fill(|| self.port.set_value(f64::from(config::default_port(kind))));
         }
         let db = !matches!(kind, "kafka" | "none");
-        self.host.set_visible(kind != "none");
-        self.port.set_visible(kind != "none");
-        self.user.set_visible(db && kind != "redis");
-        self.password.set_visible(db);
+        let server = !matches!(kind, "none" | "sqlite");
+        self.host.set_visible(server);
+        self.port.set_visible(server);
+        self.user.set_visible(db && server && kind != "redis");
+        self.password.set_visible(db && server);
         self.database.set_visible(db);
         self.database.set_title(match kind {
             "redis" => "Default DB (a number, e.g. 0)",
             "mongodb" => "Default database (e.g. admin)",
             "sqlserver" => "Default database (e.g. master)",
+            "mysql" => "Default database (optional)",
+            "sqlite" => "Database file (e.g. ~/data/app.db)",
             _ => "Default database (e.g. postgres)",
         });
         self.test_row.set_subtitle("Not tested yet");
@@ -379,12 +386,12 @@ impl Form {
         NewConnection {
             id: self.id.text().trim().to_string(),
             name: self.name.text().trim().to_string(),
-            host: if kind == "none" {
+            host: if matches!(kind.as_str(), "none" | "sqlite") {
                 "127.0.0.1".into()
             } else {
                 self.host.text().trim().to_string()
             },
-            port: if kind == "none" {
+            port: if matches!(kind.as_str(), "none" | "sqlite") {
                 0
             } else {
                 self.port.value() as u16

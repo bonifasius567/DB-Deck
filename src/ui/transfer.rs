@@ -134,6 +134,8 @@ fn with_extension(path: &std::path::Path, format: Format) -> PathBuf {
         .iter()
         .chain(Format::for_kind("sqlserver"))
         .chain(Format::for_kind("mongodb"))
+        .chain(Format::for_kind("mysql"))
+        .chain(Format::for_kind("sqlite"))
         .map(|f| format!(".{}", f.extension()))
         .find_map(|ext| name.strip_suffix(ext.as_str()).map(str::to_owned))
         .unwrap_or_else(|| name.to_string());
@@ -149,7 +151,7 @@ pub fn present_export(ctx: &Rc<Ctx>, db: &str) {
     let s = Rc::new(shell("Export Database", "Export", false));
     let group = adw::PreferencesGroup::builder()
         .title(glib_escape(&format!("{} · {db}", ctx.conn.name)))
-        .description("The dump runs inside the connection's container; the database stays online.")
+        .description(transfer::note(&ctx.conn.kind, true))
         .build();
     let format = format_row(formats);
     let (file, choose) = file_row("Save to");
@@ -241,13 +243,16 @@ pub fn present_import(ctx: &Rc<Ctx>, db: Option<&str>, on_done: Rc<dyn Fn()>) {
     let s = Rc::new(shell("Import Database", "Import", false));
     let group = adw::PreferencesGroup::builder()
         .title(glib_escape(&ctx.conn.name))
-        .description("The restore runs inside the connection's container.")
+        .description(transfer::note(&ctx.conn.kind, false))
         .build();
     let (file, choose) = file_row("File");
     let format = format_row(formats);
     let target = adw::EntryRow::builder()
         .title("Into database")
-        .text(db.unwrap_or_default())
+        .text(
+            db.or(transfer::default_target(&ctx.conn.kind))
+                .unwrap_or_default(),
+        )
         .build();
     let replace = adw::SwitchRow::builder()
         .title("Replace existing database")

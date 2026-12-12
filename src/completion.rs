@@ -11,6 +11,8 @@ use std::collections::HashMap;
 pub enum Syntax {
     Postgres,
     TSql,
+    MySql,
+    Sqlite,
     Mongo,
     Redis,
     Kafka,
@@ -19,13 +21,13 @@ pub enum Syntax {
 
 impl Syntax {
     pub fn is_sql(self) -> bool {
-        matches!(self, Self::Postgres | Self::TSql)
+        matches!(self, Self::Postgres | Self::TSql | Self::MySql | Self::Sqlite)
     }
 
     /// GtkSourceView language id used for highlighting.
     pub fn language_id(self) -> Option<&'static str> {
         match self {
-            Self::Postgres => Some("sql"),
+            Self::Postgres | Self::MySql | Self::Sqlite => Some("sql"),
             Self::TSql => Some("dbdeck-tsql"),
             Self::Mongo => Some("json"),
             Self::Redis => Some("dbdeck-redis"),
@@ -133,7 +135,7 @@ pub fn suggest(
     explicit: bool,
 ) -> Suggestions {
     match syntax {
-        Syntax::Postgres | Syntax::TSql => suggest_sql(cands, before, full, explicit),
+        Syntax::Postgres | Syntax::TSql | Syntax::MySql | Syntax::Sqlite => suggest_sql(cands, before, full, explicit),
         Syntax::Mongo => suggest_mongo(cands, before, explicit),
         Syntax::Redis | Syntax::Kafka => suggest_commands(syntax, cands, before, explicit),
         Syntax::Plain => Suggestions::default(),
@@ -143,7 +145,9 @@ pub fn suggest(
 /// The part of the word before the cursor that a suggestion replaces.
 pub fn typed_prefix(syntax: Syntax, before: &str) -> &str {
     match syntax {
-        Syntax::Postgres | Syntax::TSql => tail(before, sql_word_char),
+        Syntax::Postgres | Syntax::TSql | Syntax::MySql | Syntax::Sqlite => {
+            tail(before, sql_word_char)
+        }
         Syntax::Mongo => tail(before, mongo_word_char),
         Syntax::Redis | Syntax::Kafka => {
             tail(before, |c| !c.is_whitespace() && c != '"' && c != '\'')
@@ -176,6 +180,8 @@ pub fn insert_text(syntax: Syntax, cand: &Candidate, prefix: &str, quote_open: b
         _ => match syntax {
             Syntax::Postgres if !plain_pg_ident(w) => format!("\"{}\"", w.replace('"', "\"\"")),
             Syntax::TSql if !plain_ms_ident(w) => format!("[{}]", w.replace(']', "]]")),
+            Syntax::Sqlite if !plain_lite_ident(w) => format!("\"{}\"", w.replace('"', "\"\"")),
+            Syntax::MySql if !plain_my_ident(w) => format!("`{}`", w.replace('`', "``")),
             _ => w.clone(),
         },
     }
@@ -192,6 +198,20 @@ fn plain_ms_ident(s: &str) -> bool {
     let mut chars = s.chars();
     matches!(chars.next(), Some(c) if c.is_alphabetic() || c == '_' || c == '@' || c == '#')
         && chars.all(|c| c.is_alphanumeric() || matches!(c, '_' | '@' | '$' | '#'))
+}
+
+fn plain_lite_ident(s: &str) -> bool {
+    let mut chars = s.chars();
+    matches!(chars.next(), Some(c) if c.is_ascii_alphabetic() || c == '_')
+        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+        && !PG_RESERVED.contains(&s.to_ascii_uppercase().as_str())
+}
+
+fn plain_my_ident(s: &str) -> bool {
+    let mut chars = s.chars();
+    matches!(chars.next(), Some(c) if c.is_ascii_alphabetic() || c == '_' || c == '$')
+        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '$')
+        && !PG_RESERVED.contains(&s.to_ascii_uppercase().as_str())
 }
 
 /// Keywords that need quoting when used as a Postgres identifier.
@@ -1146,6 +1166,175 @@ const MS_CATALOG: &[(&str, &str)] = &[
     ("INFORMATION_SCHEMA", "ROUTINES"),
 ];
 
+const MY_KEYWORDS: &[&str] = &[
+    "LIMIT",
+    "OFFSET",
+    "USE",
+    "SHOW DATABASES",
+    "SHOW TABLES",
+    "SHOW COLUMNS FROM",
+    "SHOW CREATE TABLE",
+    "SHOW INDEX FROM",
+    "SHOW PROCESSLIST",
+    "SHOW VARIABLES",
+    "SHOW STATUS",
+    "DESCRIBE",
+    "EXPLAIN",
+    "EXPLAIN ANALYZE",
+    "ANALYZE TABLE",
+    "OPTIMIZE TABLE",
+    "CHECK TABLE",
+    "REPAIR TABLE",
+    "AUTO_INCREMENT",
+    "ENGINE",
+    "CHARSET",
+    "COLLATE",
+    "ON DUPLICATE KEY UPDATE",
+    "REPLACE INTO",
+    "INSERT IGNORE",
+    "IF NOT EXISTS",
+    "IF EXISTS",
+    "PROCEDURE",
+    "CALL",
+    "DELIMITER",
+    "UNSIGNED",
+    "TINYINT",
+    "INT",
+    "BIGINT",
+    "DECIMAL",
+    "VARCHAR",
+    "TEXT",
+    "LONGTEXT",
+    "BLOB",
+    "DATETIME",
+    "TIMESTAMP",
+    "DATE",
+    "JSON",
+    "ENUM",
+    "RECURSIVE",
+];
+
+const MY_FUNCTIONS: &[&str] = &[
+    "now",
+    "curdate",
+    "date_format",
+    "str_to_date",
+    "date_add",
+    "date_sub",
+    "datediff",
+    "timestampdiff",
+    "unix_timestamp",
+    "from_unixtime",
+    "concat",
+    "concat_ws",
+    "group_concat",
+    "ifnull",
+    "if",
+    "length",
+    "char_length",
+    "substring_index",
+    "replace",
+    "lpad",
+    "rpad",
+    "json_extract",
+    "json_object",
+    "json_arrayagg",
+    "json_unquote",
+    "last_insert_id",
+    "found_rows",
+    "uuid",
+    "database",
+    "version",
+    "greatest",
+    "least",
+];
+
+const MY_CATALOG: &[(&str, &str)] = &[
+    ("information_schema", "TABLES"),
+    ("information_schema", "COLUMNS"),
+    ("information_schema", "VIEWS"),
+    ("information_schema", "SCHEMATA"),
+    ("information_schema", "ROUTINES"),
+    ("information_schema", "STATISTICS"),
+    ("information_schema", "TRIGGERS"),
+    ("information_schema", "TABLE_CONSTRAINTS"),
+    ("information_schema", "KEY_COLUMN_USAGE"),
+    ("information_schema", "PROCESSLIST"),
+    ("performance_schema", "threads"),
+    ("mysql", "user"),
+];
+
+const LITE_KEYWORDS: &[&str] = &[
+    "LIMIT",
+    "OFFSET",
+    "PRAGMA",
+    "ATTACH DATABASE",
+    "DETACH DATABASE",
+    "VACUUM",
+    "ANALYZE",
+    "REINDEX",
+    "EXPLAIN QUERY PLAN",
+    "AUTOINCREMENT",
+    "WITHOUT ROWID",
+    "STRICT",
+    "INSERT OR REPLACE",
+    "INSERT OR IGNORE",
+    "ON CONFLICT",
+    "DO NOTHING",
+    "DO UPDATE",
+    "RETURNING",
+    "IF NOT EXISTS",
+    "IF EXISTS",
+    "RECURSIVE",
+    "GLOB",
+    "INTEGER",
+    "REAL",
+    "TEXT",
+    "BLOB",
+    "NUMERIC",
+    "table_info",
+    "index_list",
+    "foreign_key_list",
+    "integrity_check",
+    "journal_mode",
+    "foreign_keys",
+];
+
+const LITE_FUNCTIONS: &[&str] = &[
+    "datetime",
+    "date",
+    "time",
+    "julianday",
+    "strftime",
+    "unixepoch",
+    "ifnull",
+    "iif",
+    "instr",
+    "length",
+    "printf",
+    "format",
+    "replace",
+    "substr",
+    "group_concat",
+    "json_extract",
+    "json_object",
+    "json_group_array",
+    "typeof",
+    "random",
+    "hex",
+    "quote",
+    "last_insert_rowid",
+    "changes",
+    "total",
+    "sqlite_version",
+];
+
+const LITE_CATALOG: &[(&str, &str)] = &[
+    ("main", "sqlite_schema"),
+    ("main", "sqlite_master"),
+    ("main", "sqlite_sequence"),
+];
+
 /// The built-in vocabulary of a syntax.
 pub fn keywords(syntax: Syntax) -> Vec<Candidate> {
     let kw = |w: &&str| Candidate::new(*w, Kind::Keyword);
@@ -1170,6 +1359,20 @@ pub fn keywords(syntax: Syntax) -> Vec<Candidate> {
             .map(kw)
             .chain(SQL_FUNCTIONS.iter().chain(MS_FUNCTIONS).map(func))
             .chain(MS_CATALOG.iter().map(catalog))
+            .collect(),
+        Syntax::MySql => SQL_KEYWORDS
+            .iter()
+            .chain(MY_KEYWORDS)
+            .map(kw)
+            .chain(SQL_FUNCTIONS.iter().chain(MY_FUNCTIONS).map(func))
+            .chain(MY_CATALOG.iter().map(catalog))
+            .collect(),
+        Syntax::Sqlite => SQL_KEYWORDS
+            .iter()
+            .chain(LITE_KEYWORDS)
+            .map(kw)
+            .chain(SQL_FUNCTIONS.iter().chain(LITE_FUNCTIONS).map(func))
+            .chain(LITE_CATALOG.iter().map(catalog))
             .collect(),
         Syntax::Mongo => MONGO_COMMANDS
             .iter()
