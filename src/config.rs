@@ -71,16 +71,8 @@ pub struct Connection {
     /// Free-form driver options (e.g. `auth_source` for MongoDB).
     #[serde(default)]
     pub options: toml::Table,
-    #[serde(rename = "snippet", default)]
-    pub snippets: Vec<Snippet>,
     #[serde(rename = "action", default)]
     pub actions: Vec<ActionSpec>,
-}
-
-#[derive(Clone, Debug, Deserialize)]
-pub struct Snippet {
-    pub label: String,
-    pub text: String,
 }
 
 fn default_host() -> String {
@@ -180,9 +172,6 @@ pub fn parse(text: &str) -> Result<(Config, Vec<String>)> {
             .flatten()
         {
             *v = env.apply(v);
-        }
-        for s in &mut c.snippets {
-            s.text = env.apply(&s.text);
         }
         for a in &mut c.actions {
             a.command = env.apply(&a.command);
@@ -331,7 +320,7 @@ pub fn add_connection_to(text: &str, c: &NewConnection) -> Result<String> {
     Ok(out)
 }
 
-/// Remove the `[[connection]]` with this id (with its snippets and actions).
+/// Remove the `[[connection]]` with this id (with its actions and other sub-tables).
 pub fn remove_connection_from(text: &str, id: &str) -> Result<String> {
     use toml_edit::DocumentMut;
     let mut doc: DocumentMut = text.parse().context("config.toml is not valid TOML")?;
@@ -408,7 +397,7 @@ pub fn connection_fields(id: &str) -> Result<NewConnection> {
 }
 
 /// Change the form fields of the connection `old_id`. Everything else in its table
-/// (snippets, actions, options, icon, comments) is kept; emptied fields are removed.
+/// (actions, options, icon, comments) is kept; emptied fields are removed.
 pub fn update_connection_in(text: &str, old_id: &str, c: &NewConnection) -> Result<String> {
     use toml_edit::{DocumentMut, Value, value};
     check_fields(c)?;
@@ -593,13 +582,10 @@ mod tests {
         assert_eq!(c.password.as_deref(), Some("p@ss \\ 'x'"));
         assert_eq!(c.database, None, "empty fields are left out");
         assert_eq!(cfg.connections.len(), 6);
-        // The other connections keep their snippets and actions.
+        // The other connections keep their actions.
         let orig: Config = toml::from_str(DEFAULT_CONFIG).unwrap();
         for (a, b) in orig.connections.iter().zip(&cfg.connections) {
-            assert_eq!(
-                (a.snippets.len(), a.actions.len()),
-                (b.snippets.len(), b.actions.len())
-            );
+            assert_eq!(a.actions.len(), b.actions.len());
         }
     }
 
@@ -664,10 +650,7 @@ mod tests {
         );
         assert_eq!(b.container, None, "emptied field removed");
         assert_eq!(b.user, a.user);
-        assert_eq!(
-            (b.snippets.len(), b.actions.len()),
-            (a.snippets.len(), a.actions.len())
-        );
+        assert_eq!(b.actions.len(), a.actions.len());
         // Unchanged fields leave the text identical.
         let same = connection_fields_in(DEFAULT_CONFIG, "redis").unwrap();
         assert_eq!(

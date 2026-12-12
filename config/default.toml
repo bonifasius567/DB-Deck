@@ -12,7 +12,6 @@
 # Supported kinds: postgres, sqlserver, mongodb, redis, kafka, none (pod control only).
 #
 # Each connection can have:
-#   [[connection.snippet]]  label, text            -> shown in the Snippet menu of a Query tab
 #   [[connection.action]]   label, description, type, command, database, danger, output
 #       type   = "query" (run through the driver, result in a Query tab)
 #                "exec"  (podman exec into `container`, via sh -c)
@@ -41,18 +40,6 @@ password = "${POSTGRES_PASSWORD}"
 database = "postgres"
 pod = "postgres"
 container = "postgres-server"
-
-[[connection.snippet]]
-label = "Largest tables"
-text = """
-SELECT schemaname, relname, pg_size_pretty(pg_total_relation_size(relid)) AS size
-FROM pg_catalog.pg_statio_user_tables
-ORDER BY pg_total_relation_size(relid) DESC
-LIMIT 20"""
-
-[[connection.snippet]]
-label = "Active locks"
-text = "SELECT pid, mode, granted, relation::regclass FROM pg_locks WHERE relation IS NOT NULL"
 
 [[connection.action]]
 label = "Back up all databases"
@@ -83,12 +70,6 @@ database = "master"
 pod = "sqlserver"
 container = "sqlserver-server"
 
-[[connection.snippet]]
-label = "Blocking requests"
-text = """
-SELECT session_id, blocking_session_id, wait_type, wait_time, DB_NAME(database_id) AS db
-FROM sys.dm_exec_requests WHERE blocking_session_id <> 0"""
-
 [[connection.action]]
 label = "List backup files"
 description = "ls /var/opt/mssql/data/*.bak in the container"
@@ -109,10 +90,6 @@ pod = "mongodb"
 container = "mongodb-server"
 options = { auth_source = "admin" }
 
-[[connection.snippet]]
-label = "Replication / server status"
-text = '{"hello": 1}'
-
 [[connection.action]]
 label = "Backup (mongodump --archive)"
 description = "mongodump of every database into one archive file"
@@ -132,10 +109,6 @@ database = "0"
 pod = "redis"
 container = "redis-server"
 
-[[connection.snippet]]
-label = "Scan keys"
-text = "SCAN 0 COUNT 100"
-
 [[connection.action]]
 label = "Rewrite AOF"
 description = "BGREWRITEAOF to compact the append-only file"
@@ -152,10 +125,6 @@ host = "127.0.0.1"
 port = 9092
 pod = "kafka"
 container = "kafka-server"
-
-[[connection.snippet]]
-label = "List topics"
-text = "topics"
 
 [[connection.action]]
 label = "Consumer groups"

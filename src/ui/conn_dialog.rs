@@ -154,7 +154,7 @@ pub fn present(
     check.add(&form.test_row);
     if original.is_some() {
         check.set_description(Some(
-            "Snippets, actions, options and comments of this connection are kept. \
+            "Actions, options and comments of this connection are kept. \
              Tabs that are already open keep the old settings until they are reopened.",
         ));
     }

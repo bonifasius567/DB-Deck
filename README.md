@@ -27,15 +27,15 @@ shows the pod status (checked every `poll_seconds`).
 ### Managing connections
 
 - **Add**: the **+** button above the tree (or menu → *Add Connection…*) opens a form with name, ID, kind, host/port (the port follows the kind), user/password (`${VAR}` allowed), default database, and pod/container. **Test** tries the connection before saving.
-- **Edit**: right-click a connection → *Edit Connection…*. The same form opens pre-filled with the raw values from config.toml (`${VAR}` stays as written). The ID can be changed as long as it is not taken. Snippets, actions, `options`, `icon`, and any other keys of that connection are kept. Tabs that are already open keep the old settings until they are closed.
-- **Remove**: right-click a connection → *Remove Connection…*. The `[[connection]]` entry, with its snippets and actions, is removed from config.toml and its tabs are closed. Databases and pods are not touched.
+- **Edit**: right-click a connection → *Edit Connection…*. The same form opens pre-filled with the raw values from config.toml (`${VAR}` stays as written). The ID can be changed as long as it is not taken. Actions, `options`, `icon`, and any other keys of that connection are kept. Tabs that are already open keep the old settings until they are closed.
+- **Remove**: right-click a connection → *Remove Connection…*. The `[[connection]]` entry, with its actions, is removed from config.toml and its tabs are closed. Databases and pods are not touched.
 - Every change rewrites config.toml without losing comments or formatting, and the previous version is kept in `config.toml.bak`.
 
 ### Document tabs
 
 | Tab | Contents |
 |---|---|
-| **Query** | Editor with syntax highlighting and suggestions (see below) + result grid. SQL for Postgres/SQL Server (`GO` separates batches), `runCommand` JSON for MongoDB, Redis commands (one per line), Kafka commands (`topics`, `describe`, `consume`, `produce`, `create-topic`, `delete-topic`). Ctrl+Enter or F5 runs the selected text, or the whole editor when nothing is selected. Results can be copied or saved as TSV. Open as many Query tabs as you like. |
+| **Query** | A **Database** dropdown (the databases on the server; db index for Redis), an editor with syntax highlighting and suggestions (see below), and a result grid. SQL for Postgres/SQL Server (`GO` separates batches), `runCommand` JSON for MongoDB, Redis commands (one per line), Kafka commands (`topics`, `describe`, `consume`, `produce`, `create-topic`, `delete-topic`). Ctrl+Enter or F5 runs the selected text, or the whole editor when nothing is selected. Results can be copied or saved as TSV. Open as many Query tabs as you like. |
 | **Properties** | Server, database, table/view, collection, key, or topic. For tables: estimated rows, sizes, owner, last VACUUM/ANALYZE, columns, indexes, constraints, and the foreign keys that reference it. |
 | **Maintenance** | Server version, pod start/stop/restart, the database that actions run against, the driver's built-in actions (VACUUM, backup, FLUSHDB, create/delete topic, ...) and custom actions from the config. Dangerous actions ask for confirmation. |
 | **Log** | `podman logs --tail N <container>`, with a follow mode. |
@@ -102,10 +102,6 @@ pod = "postgres"             # pod controlled by the start/stop buttons (optiona
 container = "postgres-server" # for the Log tab and exec actions (optional)
 icon = "drive-harddisk-symbolic"
 builtin_actions = true
-
-[[connection.snippet]]       # shown under the Snippet button of a Query tab
-label = "Latest users"
-text = "SELECT * FROM users ORDER BY created_at DESC LIMIT 20"
 
 [[connection.action]]        # shown in the Maintenance tab
 label = "Back up app"

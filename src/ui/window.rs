@@ -348,7 +348,7 @@ impl Window {
         let dialog = adw::AlertDialog::new(
             Some(&format!("Remove connection \u{201c}{name}\u{201d}?")),
             Some(&format!(
-                "The [[connection]] entry id = \"{id}\" and its snippets and actions are removed from \
+                "The [[connection]] entry id = \"{id}\" and its actions are removed from \
                  config.toml, and its tabs are closed. The previous version is kept in config.toml.bak.\n\n\
                  Databases, data and Podman pods are not touched."
             )),

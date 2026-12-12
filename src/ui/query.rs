@@ -1,4 +1,4 @@
-//! "Query" tab: editor, snippets and result grid.
+//! "Query" tab: database picker, editor and result grid.
 
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -16,7 +16,8 @@ pub struct QueryPage {
     pub widget: gtk::Paned,
     ctx: Rc<Ctx>,
     code: Editor,
-    db_entry: gtk::Entry,
+    /// Database (or Redis db index) the editor runs against.
+    db: DbPicker,
     run_button: gtk::Button,
     spinner: gtk::Spinner,
     status: gtk::Label,
@@ -36,28 +37,13 @@ impl QueryPage {
         let bar = gtk::Box::new(gtk::Orientation::Horizontal, 6);
         bar.add_css_class("toolbar-row");
 
-        let db_entry = gtk::Entry::builder()
-            .text(ctx.conn.database.clone().unwrap_or_default())
-            .width_chars(14)
-            .build();
+        let db = DbPicker::new(ctx.conn.database.clone().filter(|d| !d.trim().is_empty()));
         if let Some(label) = ctx.driver.context_label() {
-            db_entry.set_placeholder_text(Some(label));
-            db_entry.set_tooltip_text(Some(&format!("{label} the command runs in")));
+            db.dropdown
+                .set_tooltip_text(Some(&format!("{label} the command runs in")));
             bar.append(&dim_label(label));
-            bar.append(&db_entry);
+            bar.append(&db.dropdown);
         }
-
-        let snippets = gtk::MenuButton::builder()
-            .child(
-                &adw::ButtonContent::builder()
-                    .icon_name("view-list-bullet-symbolic")
-                    .label("Snippet")
-                    .build(),
-            )
-            .tooltip_text("Snippets from config.toml")
-            .build();
-        snippets.add_css_class("flat");
-        bar.append(&snippets);
 
         let hint = dim_label(ctx.driver.query_hint());
         hint.set_hexpand(true);
@@ -129,7 +115,7 @@ impl QueryPage {
             widget,
             ctx,
             code,
-            db_entry,
+            db,
             run_button,
             spinner,
             status,
@@ -141,27 +127,18 @@ impl QueryPage {
             completion_gen: std::cell::Cell::new(0),
         });
 
-        this.build_snippets(&snippets);
-
         let t = this.clone();
         this.run_button.connect_clicked(move |_| t.run());
-        let t = this.clone();
-        this.db_entry.connect_activate(move |_| t.run());
-        // Reload suggestions for the new database once typing pauses.
+        // Suggestions follow the chosen database.
         let weak = Rc::downgrade(&this);
-        this.db_entry.connect_changed(move |_| {
-            let Some(t) = weak.upgrade() else { return };
-            let generation = t.completion_gen.get() + 1;
-            t.completion_gen.set(generation);
-            let weak = Rc::downgrade(&t);
-            glib::timeout_add_local_once(Duration::from_millis(600), move || {
-                if let Some(t) = weak.upgrade()
-                    && t.completion_gen.get() == generation
-                {
-                    t.load_completions();
-                }
-            });
+        this.db.dropdown.connect_selected_notify(move |_| {
+            if let Some(t) = weak.upgrade()
+                && !t.db.filling.get()
+            {
+                t.load_completions();
+            }
         });
+        this.load_databases();
         this.load_completions();
 
         let keys = gtk::EventControllerKey::new();
@@ -190,42 +167,6 @@ impl QueryPage {
             glib::spawn_future_local(async move { t.save_tsv().await });
         });
         this
-    }
-
-    fn build_snippets(&self, button: &gtk::MenuButton) {
-        let snippets = self.ctx.conn.snippets.clone();
-        if snippets.is_empty() {
-            button.set_visible(false);
-            return;
-        }
-        let list = gtk::ListBox::new();
-        list.set_selection_mode(gtk::SelectionMode::None);
-        list.add_css_class("boxed-list-separate");
-        for s in &snippets {
-            let row = adw::ActionRow::builder()
-                .title(&s.label)
-                .activatable(true)
-                .build();
-            row.set_subtitle(&super::glib_escape(
-                &s.text
-                    .lines()
-                    .next()
-                    .unwrap_or_default()
-                    .chars()
-                    .take(60)
-                    .collect::<String>(),
-            ));
-            list.append(&row);
-        }
-        let popover = gtk::Popover::builder().child(&list).build();
-        button.set_popover(Some(&popover));
-        let buffer = self.code.buffer.clone();
-        list.connect_row_activated(move |_, row| {
-            if let Some(s) = snippets.get(row.index() as usize) {
-                buffer.set_text(&s.text);
-            }
-            popover.popdown();
-        });
     }
 
     pub fn text(&self) -> String {
@@ -257,16 +198,48 @@ impl QueryPage {
         );
     }
 
-    /// Context field (database / db index), `None` if empty.
+    /// Fill the database dropdown from the server (the databases the tree shows).
+    fn load_databases(self: &Rc<Self>) {
+        if self.ctx.driver.context_label().is_none() {
+            return;
+        }
+        let driver = self.ctx.driver.clone();
+        let weak = Rc::downgrade(self);
+        runtime::spawn(
+            async move {
+                let nodes = driver.browse(&[]).await?;
+                Ok::<_, anyhow::Error>(
+                    nodes
+                        .into_iter()
+                        .filter(|n| n.kind == crate::model::NodeKind::Database)
+                        .map(|n| {
+                            let value = driver
+                                .context_of(&n.path)
+                                .unwrap_or_else(|| n.label.clone());
+                            (value, n.label)
+                        })
+                        .collect::<Vec<_>>(),
+                )
+            },
+            move |result| {
+                if let Some(t) = weak.upgrade()
+                    && let Ok(items) = result
+                {
+                    t.db.set_items(items);
+                }
+            },
+        );
+    }
+
+    /// Selected database / db index, `None` for the connection's default.
     pub fn current_db(&self) -> Option<String> {
-        let t = self.db_entry.text().trim().to_string();
-        (!t.is_empty()).then_some(t)
+        self.db.selected()
     }
 
     /// Put `text` in the editor (and optionally switch database) without running it.
     pub fn set_text(&self, database: Option<String>, text: &str) {
         if let Some(db) = database {
-            self.db_entry.set_text(&db);
+            self.db.select(&db);
         }
         self.code.buffer.set_text(text);
         self.code
@@ -292,7 +265,7 @@ impl QueryPage {
     /// Put `text` in the editor (and optionally switch database), then run it.
     pub fn run_text(self: &Rc<Self>, database: Option<String>, text: &str) {
         if let Some(db) = database {
-            self.db_entry.set_text(&db);
+            self.db.select(&db);
         }
         self.code.buffer.set_text(text);
         self.run();
@@ -332,6 +305,7 @@ impl QueryPage {
                     Ok(r) => {
                         this.show(r, elapsed);
                         if changes_schema {
+                            this.load_databases();
                             this.load_completions();
                         }
                     }
@@ -383,6 +357,86 @@ impl QueryPage {
             match std::fs::write(&path, tsv) {
                 Ok(()) => self.ctx.toast(format!("Saved: {}", path.display())),
                 Err(e) => self.ctx.error(&e.into()),
+            }
+        }
+    }
+}
+
+/// Dropdown of databases. Each item has a value passed to the driver and a
+/// label; the empty value means "the connection's default".
+struct DbPicker {
+    dropdown: gtk::DropDown,
+    labels: gtk::StringList,
+    values: RefCell<Vec<String>>,
+    /// True while the list is rebuilt, so selection changes are not reported.
+    filling: std::cell::Cell<bool>,
+}
+
+impl DbPicker {
+    fn new(current: Option<String>) -> Self {
+        let labels = gtk::StringList::new(&[]);
+        let dropdown = gtk::DropDown::builder()
+            .model(&labels)
+            .enable_search(true)
+            .expression(gtk::PropertyExpression::new(
+                gtk::StringObject::static_type(),
+                None::<gtk::Expression>,
+                "string",
+            ))
+            .build();
+        let picker = Self {
+            dropdown,
+            labels,
+            values: RefCell::new(Vec::new()),
+            filling: std::cell::Cell::new(false),
+        };
+        let (value, label) = match current {
+            Some(d) => (d.clone(), d),
+            None => (String::new(), "Default".to_string()),
+        };
+        picker.set_items(vec![(value, label)]);
+        picker
+    }
+
+    fn selected(&self) -> Option<String> {
+        let i = self.dropdown.selected() as usize;
+        self.values
+            .borrow()
+            .get(i)
+            .filter(|v| !v.is_empty())
+            .cloned()
+    }
+
+    /// Replace the items, keeping the current selection (added if missing).
+    fn set_items(&self, items: Vec<(String, String)>) {
+        let keep = self.selected().unwrap_or_default();
+        let mut items = items;
+        if !items.iter().any(|(v, _)| *v == keep) {
+            let label = if keep.is_empty() {
+                "Default".to_string()
+            } else {
+                keep.clone()
+            };
+            items.insert(0, (keep.clone(), label));
+        }
+        self.filling.set(true);
+        let labels: Vec<&str> = items.iter().map(|(_, l)| l.as_str()).collect();
+        self.labels.splice(0, self.labels.n_items(), &labels);
+        let index = items.iter().position(|(v, _)| *v == keep).unwrap_or(0);
+        *self.values.borrow_mut() = items.into_iter().map(|(v, _)| v).collect();
+        self.dropdown.set_selected(index as u32);
+        self.filling.set(false);
+    }
+
+    /// Select `value`, adding it to the list when unknown.
+    fn select(&self, value: &str) {
+        let index = self.values.borrow().iter().position(|v| v == value);
+        match index {
+            Some(i) => self.dropdown.set_selected(i as u32),
+            None => {
+                self.values.borrow_mut().push(value.to_string());
+                self.labels.append(value);
+                self.dropdown.set_selected(self.labels.n_items() - 1);
             }
         }
     }
