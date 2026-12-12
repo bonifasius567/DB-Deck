@@ -5,6 +5,8 @@
 //! `DBDECK_TAB=<query|properties|maintenance|logs>`  open a tab for the selected node
 //! `DBDECK_QUERY=<text>`  open a Query tab for the connection and run text
 //! `DBDECK_FILTER=<text>`  type into the tree's filter box once the path is revealed
+//! `DBDECK_ACTION=<name[:string]>`  activate a window action, e.g. `add-connection`
+//!   or `remove-connection:redis` (shows the confirmation)
 //! `DBDECK_SCREENSHOT=<file.png>`  save a PNG of the window after `DBDECK_SHOT_DELAY` ms
 //!   (default 4000), then quit
 
@@ -54,6 +56,20 @@ pub fn autopilot(win: &Rc<Window>) {
             glib::ControlFlow::Break
         });
     }
+    if let Some(action) = env("DBDECK_ACTION") {
+        let w = win.clone();
+        glib::timeout_add_local_once(Duration::from_millis(500), move || {
+            let (name, arg) = match action.split_once(':') {
+                Some((n, a)) => (n.to_string(), Some(a.to_variant())),
+                None => (action.clone(), None),
+            };
+            if let Err(e) =
+                WidgetExt::activate_action(&w.window, &format!("win.{name}"), arg.as_ref())
+            {
+                eprintln!("dbdeck: DBDECK_ACTION {action}: {e}");
+            }
+        });
+    }
     if let Some(path) = env("DBDECK_SCREENSHOT") {
         let delay = env("DBDECK_SHOT_DELAY")
             .and_then(|d| d.parse().ok())
@@ -63,7 +79,11 @@ pub fn autopilot(win: &Rc<Window>) {
             if let Err(e) = screenshot(&window, &path) {
                 eprintln!("dbdeck: screenshot failed: {e}");
             }
-            window.close();
+            // Quit the app: closing the window would only close an open dialog.
+            match window.application() {
+                Some(app) => app.quit(),
+                None => window.close(),
+            }
         });
     }
 }

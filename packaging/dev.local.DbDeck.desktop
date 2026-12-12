@@ -1,6 +1,6 @@
 [Desktop Entry]
 Name=DB Deck
-Comment=Kelola database lokal di pod Podman
+Comment=Manage local databases running in Podman pods
 Exec=dbdeck
 Icon=drive-harddisk
 Terminal=false

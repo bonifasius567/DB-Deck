@@ -1,33 +1,33 @@
-# DB Deck — konfigurasi koneksi
+# DB Deck — connection settings
 #
-# File ini disalin ke ~/.config/dbdeck/config.toml saat aplikasi pertama kali jalan.
-# Edit file di ~/.config/dbdeck/, lalu pilih "Muat ulang konfigurasi" di menu aplikasi.
+# This file is copied to ~/.config/dbdeck/config.toml the first time the app runs.
+# Edit the file in ~/.config/dbdeck/, then choose "Reload Configuration" in the app menu.
 #
-# Nilai string boleh memakai ${NAMA_VAR}: diambil dari env_file, lalu dari environment.
-# Jangan tulis password langsung di sini kalau file ini akan dibagikan.
+# String values may use ${VAR_NAME}: read from env_file first, then from the environment.
+# Do not write passwords here directly if you plan to share this file.
 #
-# Opsional per koneksi: icon = "nama-ikon-symbolic", builtin_actions = false (sembunyikan aksi bawaan),
-# options = { ... } (opsi khusus driver: auth_source untuk MongoDB, brokers = [..] untuk Kafka).
+# Optional per connection: icon = "some-icon-symbolic", builtin_actions = false (hide the built-in actions),
+# options = { ... } (driver-specific options: auth_source for MongoDB, brokers = [..] for Kafka).
 #
-# Jenis (kind) yang didukung: postgres, sqlserver, mongodb, redis, kafka, none (hanya kontrol pod).
+# Supported kinds: postgres, sqlserver, mongodb, redis, kafka, none (pod control only).
 #
-# Tiap koneksi bisa punya:
-#   [[connection.snippet]]  label, text            -> muncul di menu Snippet pada tab Query
+# Each connection can have:
+#   [[connection.snippet]]  label, text            -> shown in the Snippet menu of a Query tab
 #   [[connection.action]]   label, description, type, command, database, danger, output
-#       type   = "query" (dijalankan lewat driver, hasil di tab Query)
-#                "exec"  (podman exec ke `container`, lewat sh -c)
-#                "host"  (sh -c di komputer ini)
-#       output = "show" (dialog / tab Query), "save" (simpan ke file), "toast" (notifikasi singkat)
-#       danger = true   -> minta konfirmasi dulu
-#       extension       -> ekstensi file saran untuk output = "save"
-#       {{nama}} di command -> ditanyakan saat aksi dijalankan
+#       type   = "query" (run through the driver, result in a Query tab)
+#                "exec"  (podman exec into `container`, via sh -c)
+#                "host"  (sh -c on this computer)
+#       output = "show" (dialog / Query tab), "save" (save to a file), "toast" (short notification)
+#       danger = true   -> ask for confirmation first
+#       extension       -> suggested file extension for output = "save"
+#       {{name}} in command -> asked for when the action runs
 
 env_file = "~/Documents/local-db/.env"
 
 [ui]
-poll_seconds = 5     # interval cek status pod
-row_limit = 500      # batas baris hasil query yang ditampilkan
-log_lines = 300      # jumlah baris log container
+poll_seconds = 5     # how often to check pod status
+row_limit = 500      # maximum query result rows shown
+log_lines = 300      # number of container log lines
 
 # ───────────────────────────── PostgreSQL ─────────────────────────────
 [[connection]]
@@ -43,7 +43,7 @@ pod = "postgres"
 container = "postgres-server"
 
 [[connection.snippet]]
-label = "Tabel terbesar"
+label = "Largest tables"
 text = """
 SELECT schemaname, relname, pg_size_pretty(pg_total_relation_size(relid)) AS size
 FROM pg_catalog.pg_statio_user_tables
@@ -51,20 +51,20 @@ ORDER BY pg_total_relation_size(relid) DESC
 LIMIT 20"""
 
 [[connection.snippet]]
-label = "Lock aktif"
+label = "Active locks"
 text = "SELECT pid, mode, granted, relation::regclass FROM pg_locks WHERE relation IS NOT NULL"
 
 [[connection.action]]
-label = "Backup semua database"
-description = "pg_dumpall di dalam container, hasil disimpan ke file .sql"
+label = "Back up all databases"
+description = "pg_dumpall inside the container, saved to a .sql file"
 type = "exec"
 command = "pg_dumpall -U ${POSTGRES_USER}"
 output = "save"
 extension = "sql"
 
 [[connection.action]]
-label = "Backup satu database"
-description = "pg_dump {{database}} ke file .sql"
+label = "Back up one database"
+description = "pg_dump {{database}} to a .sql file"
 type = "exec"
 command = "pg_dump -U ${POSTGRES_USER} {{database}}"
 output = "save"
@@ -84,16 +84,16 @@ pod = "sqlserver"
 container = "sqlserver-server"
 
 [[connection.snippet]]
-label = "Job/proses yang memblokir"
+label = "Blocking requests"
 text = """
 SELECT session_id, blocking_session_id, wait_type, wait_time, DB_NAME(database_id) AS db
 FROM sys.dm_exec_requests WHERE blocking_session_id <> 0"""
 
 [[connection.action]]
-label = "Daftar file backup"
-description = "ls /var/opt/mssql/data/*.bak di container"
+label = "List backup files"
+description = "ls /var/opt/mssql/data/*.bak in the container"
 type = "exec"
-command = "ls -lh /var/opt/mssql/data/*.bak 2>/dev/null || echo 'Belum ada file .bak'"
+command = "ls -lh /var/opt/mssql/data/*.bak 2>/dev/null || echo 'No .bak files yet'"
 
 # ───────────────────────────── MongoDB ─────────────────────────────
 [[connection]]
@@ -110,12 +110,12 @@ container = "mongodb-server"
 options = { auth_source = "admin" }
 
 [[connection.snippet]]
-label = "Status replikasi / server"
+label = "Replication / server status"
 text = '{"hello": 1}'
 
 [[connection.action]]
 label = "Backup (mongodump --archive)"
-description = "mongodump semua database ke satu file archive"
+description = "mongodump of every database into one archive file"
 type = "exec"
 command = "mongodump --quiet --archive -u ${MONGO_USER} -p ${MONGO_PASSWORD} --authenticationDatabase admin"
 output = "save"
@@ -133,12 +133,12 @@ pod = "redis"
 container = "redis-server"
 
 [[connection.snippet]]
-label = "Key dengan TTL"
+label = "Scan keys"
 text = "SCAN 0 COUNT 100"
 
 [[connection.action]]
 label = "Rewrite AOF"
-description = "BGREWRITEAOF untuk merapikan file append-only"
+description = "BGREWRITEAOF to compact the append-only file"
 type = "query"
 command = "BGREWRITEAOF"
 output = "toast"
@@ -154,11 +154,11 @@ pod = "kafka"
 container = "kafka-server"
 
 [[connection.snippet]]
-label = "Daftar topic"
+label = "List topics"
 text = "topics"
 
 [[connection.action]]
 label = "Consumer groups"
-description = "kafka-consumer-groups.sh --list di dalam container"
+description = "kafka-consumer-groups.sh --list inside the container"
 type = "exec"
 command = "/opt/kafka/bin/kafka-consumer-groups.sh --bootstrap-server localhost:9092 --list"

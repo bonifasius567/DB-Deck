@@ -114,9 +114,9 @@ impl Tabs {
         }
         let page = PropertiesPage::new(ctx.clone(), node.clone());
         let title = if node.path.is_empty() {
-            format!("Properti · {}", ctx.conn.name)
+            format!("Properties · {}", ctx.conn.name)
         } else {
-            format!("Properti · {}", node.label)
+            format!("Properties · {}", node.label)
         };
         self.add(
             ctx,
@@ -132,7 +132,7 @@ impl Tabs {
 
     pub fn open_logs(&self, ctx: &Rc<Ctx>) {
         if ctx.conn.container.is_none() {
-            ctx.toast("Tidak ada `container` di config.toml untuk koneksi ini");
+            ctx.toast("This connection has no `container` in config.toml");
             return;
         }
         if self.focus(ctx, "logs") {
@@ -166,7 +166,7 @@ impl Tabs {
         self.add(
             ctx,
             "maintenance".into(),
-            &format!("Perawatan · {}", ctx.conn.name),
+            &format!("Maintenance · {}", ctx.conn.name),
             "emblem-system-symbolic",
             page.widget.upcast_ref(),
             Some(page.clone()),
@@ -242,6 +242,20 @@ impl Tabs {
         }
     }
 
+    /// Close every tab of a connection (it was removed from config.toml).
+    pub fn close_connection(&self, conn_id: &str) {
+        let pages: Vec<adw::TabPage> = self
+            .tabs
+            .borrow()
+            .iter()
+            .filter(|t| t.ctx.conn.id == conn_id)
+            .map(|t| t.page.clone())
+            .collect();
+        for p in pages {
+            self.view.close_page(&p);
+        }
+    }
+
     pub fn set_pod_state(&self, conn_id: &str, state: PodState) {
         let old = self.pods.borrow_mut().insert(conn_id.to_string(), state);
         if old == Some(state) {
@@ -268,14 +282,14 @@ fn update_banner(banner: &adw::Banner, ctx: &Ctx, state: PodState) {
     match state {
         PodState::Stopped => {
             banner.set_title(&glib_escape(&format!(
-                "Pod '{pod}' berhenti — database tidak bisa diakses"
+                "Pod '{pod}' is stopped — the database is not reachable"
             )));
-            banner.set_button_label(Some("Jalankan pod"));
+            banner.set_button_label(Some("Start Pod"));
             banner.set_revealed(true);
         }
         PodState::Missing => {
             banner.set_title(&glib_escape(&format!(
-                "Pod '{pod}' belum dibuat — jalankan setup.sh dulu"
+                "Pod '{pod}' does not exist yet — run setup.sh first"
             )));
             banner.set_button_label(None);
             banner.set_revealed(true);

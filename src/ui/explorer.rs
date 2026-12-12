@@ -43,7 +43,7 @@ impl Explorer {
     pub fn new(tabs: Rc<Tabs>, pod_action: PodAction) -> Rc<Self> {
         let widget = gtk::Box::new(gtk::Orientation::Vertical, 0);
         let search = gtk::SearchEntry::builder()
-            .placeholder_text("Filter objek yang sudah dimuat")
+            .placeholder_text("Filter loaded objects")
             .margin_start(8)
             .margin_end(8)
             .margin_top(6)
@@ -289,9 +289,8 @@ impl Explorer {
         tree_item(&self.selected_row()?)
     }
 
-    /// Select a row by connection id and node path (debug autopilot). Expands
-    /// the deepest loaded ancestor and returns `false` while the path is not loaded yet.
-    #[cfg(debug_assertions)]
+    /// Select a row by connection id and node path. Expands the deepest loaded
+    /// ancestor and returns `false` while the path is not loaded yet.
     pub fn reveal(&self, conn_id: &str, path: &[String]) -> bool {
         let n = self.selection.n_items();
         let mut deepest: Option<(usize, u32, gtk::TreeListRow)> = None;
@@ -382,7 +381,7 @@ impl Explorer {
         let driver = ctx.driver.clone();
         let ctx = ctx.clone();
         runtime::spawn(async move { driver.disconnect().await }, move |()| {
-            ctx.toast(format!("{}: koneksi diputus", ctx.conn.name));
+            ctx.toast(format!("{}: disconnected", ctx.conn.name));
         });
     }
 
@@ -482,7 +481,7 @@ impl Explorer {
             None,
             Box::new(|t, ti, _, _| {
                 t.widget.clipboard().set_text(&qualified_name(&ti.node));
-                ti.ctx.toast("Nama disalin");
+                ti.ctx.toast("Name copied");
             }),
         );
         add("refresh", None, Box::new(|t, _, row, _| t.refresh(&row)));
@@ -520,6 +519,22 @@ impl Explorer {
                 let _ = t.widget.activate_action("win.edit-config", None);
             }),
         );
+        add(
+            "remove-connection",
+            None,
+            Box::new(|t, ti, _, _| {
+                let id = ti.ctx.conn.id.to_variant();
+                let _ = t.widget.activate_action("win.remove-connection", Some(&id));
+            }),
+        );
+        add(
+            "edit-connection",
+            None,
+            Box::new(|t, ti, _, _| {
+                let id = ti.ctx.conn.id.to_variant();
+                let _ = t.widget.activate_action("win.edit-connection", Some(&id));
+            }),
+        );
         self.widget.insert_action_group("tree", Some(&group));
     }
 }
@@ -548,7 +563,7 @@ fn tree_item(row: &gtk::TreeListRow) -> Option<TreeItem> {
     Some(ti)
 }
 
-/// Fill `store` from `Driver::browse` in the background, showing "Memuat…" meanwhile.
+/// Fill `store` from `Driver::browse` in the background, showing "Loading…" meanwhile.
 fn fill(store: &gio::ListStore, ctx: &Rc<Ctx>, node: &Node) {
     let item = |n: Node| {
         glib::BoxedAnyObject::new(TreeItem {
@@ -559,7 +574,7 @@ fn fill(store: &gio::ListStore, ctx: &Rc<Ctx>, node: &Node) {
     store.splice(
         0,
         store.n_items(),
-        &[item(placeholder("Memuat…", NodeKind::Placeholder))],
+        &[item(placeholder("Loading…", NodeKind::Placeholder))],
     );
     let driver = ctx.driver.clone();
     let path = node.path.clone();
@@ -574,7 +589,7 @@ fn fill(store: &gio::ListStore, ctx: &Rc<Ctx>, node: &Node) {
         };
         let items: Vec<glib::BoxedAnyObject> = match res {
             Ok(nodes) if nodes.is_empty() => {
-                vec![item(placeholder("(kosong)", NodeKind::Placeholder))]
+                vec![item(placeholder("(empty)", NodeKind::Placeholder))]
             }
             Ok(nodes) => nodes.into_iter().map(item).collect(),
             Err(e) => {
@@ -644,10 +659,10 @@ fn menu_for(ti: &TreeItem, row: &gtk::TreeListRow) -> gio::Menu {
             Some("tree.open"),
         );
     } else if preview {
-        main.append(Some("Buka"), Some("tree.open"));
+        main.append(Some("Open"), Some("tree.open"));
     }
     if matches!(node.kind, K::Connection | K::Database | K::Schema) {
-        main.append(Some("Query Baru"), Some("tree.new-query"));
+        main.append(Some("New Query"), Some("tree.new-query"));
     }
     menu.append_section(None, &main);
 
@@ -658,7 +673,7 @@ fn menu_for(ti: &TreeItem, row: &gtk::TreeListRow) -> gio::Menu {
             sub.append(Some(k.label()), Some(&format!("tree.script::{}", k.id())));
         }
         let section = gio::Menu::new();
-        section.append_submenu(Some("Script sebagai"), &sub);
+        section.append_submenu(Some("Script As"), &sub);
         menu.append_section(None, &section);
     }
 
@@ -675,10 +690,10 @@ fn menu_for(ti: &TreeItem, row: &gtk::TreeListRow) -> gio::Menu {
             | K::Key
             | K::Topic
     ) {
-        misc.append(Some("Properti"), Some("tree.properties"));
+        misc.append(Some("Properties"), Some("tree.properties"));
     }
     if node.kind != K::Connection {
-        misc.append(Some("Salin nama"), Some("tree.copy-name"));
+        misc.append(Some("Copy Name"), Some("tree.copy-name"));
     }
     if row.is_expandable() {
         misc.append(Some("Refresh"), Some("tree.refresh"));
@@ -687,7 +702,7 @@ fn menu_for(ti: &TreeItem, row: &gtk::TreeListRow) -> gio::Menu {
 
     if node.kind == K::Connection {
         let conn = gio::Menu::new();
-        conn.append(Some("Putuskan koneksi"), Some("tree.disconnect"));
+        conn.append(Some("Disconnect"), Some("tree.disconnect"));
         if ti.ctx.conn.pod.is_some() {
             let pod = gio::Menu::new();
             pod.append(Some("Start"), Some("tree.pod::start"));
@@ -698,9 +713,13 @@ fn menu_for(ti: &TreeItem, row: &gtk::TreeListRow) -> gio::Menu {
         if ti.ctx.conn.container.is_some() {
             conn.append(Some("Log"), Some("tree.logs"));
         }
-        conn.append(Some("Perawatan"), Some("tree.maintenance"));
+        conn.append(Some("Maintenance"), Some("tree.maintenance"));
         conn.append(Some("Edit config.toml"), Some("tree.edit-config"));
         menu.append_section(None, &conn);
+        let manage = gio::Menu::new();
+        manage.append(Some("Edit Connection…"), Some("tree.edit-connection"));
+        manage.append(Some("Remove Connection…"), Some("tree.remove-connection"));
+        menu.append_section(None, &manage);
     }
     menu
 }

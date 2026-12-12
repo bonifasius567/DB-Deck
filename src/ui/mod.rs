@@ -1,6 +1,7 @@
 //! GTK / libadwaita user interface.
 
 pub mod actions;
+pub mod conn_dialog;
 #[cfg(debug_assertions)]
 pub mod debug;
 pub mod explorer;

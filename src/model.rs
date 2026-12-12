@@ -257,9 +257,9 @@ impl QueryResult {
         let truncated = total > limit;
         rows.truncate(limit);
         let message = if truncated {
-            format!("{limit} dari {total} baris ditampilkan")
+            format!("showing {limit} of {total} rows")
         } else {
-            format!("{total} baris")
+            format!("{total} rows")
         };
         Self {
             columns,

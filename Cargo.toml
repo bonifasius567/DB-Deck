@@ -3,7 +3,7 @@ name = "dbdeck"
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.88"
-description = "Kelola database lokal (Postgres, SQL Server, MongoDB, Redis, Kafka) di pod Podman"
+description = "Manage local databases (Postgres, SQL Server, MongoDB, Redis, Kafka) running in Podman pods"
 license = "MIT"
 
 [dependencies]
@@ -25,3 +25,4 @@ tokio = { version = "1.54.2", features = ["rt-multi-thread", "process", "macros"
 tokio-postgres = "0.7.19"
 tokio-util = { version = "0.7.20", features = ["compat"] }
 toml = "1.2.3"
+toml_edit = { version = "0.25.21", default-features = false, features = ["parse", "display"] }

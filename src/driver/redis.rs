@@ -68,12 +68,12 @@ impl Redis {
         let s = pick_db(database, &self.default_db);
         let s = s.strip_prefix("db").unwrap_or(s);
         s.parse()
-            .with_context(|| format!("database Redis harus angka (0, 1, ...), bukan '{s}'"))
+            .with_context(|| format!("a Redis database must be a number (0, 1, ...), not '{s}'"))
     }
 
     async fn cmd(&self, db: u32, args: &[String]) -> Result<Value> {
         let Some((name, rest)) = args.split_first() else {
-            bail!("perintah kosong")
+            bail!("empty command")
         };
         let mut c = redis::cmd(name);
         for a in rest {
@@ -174,7 +174,7 @@ fn to_table(command: &str, args: &[String], v: Value, limit: usize) -> QueryResu
                         .collect(),
                     limit,
                 );
-                r.message = format!("{} — cursor berikutnya: {}", r.message, text(cursor));
+                r.message = format!("{} — next cursor: {}", r.message, text(cursor));
                 return r;
             }
             let rows = items
@@ -224,7 +224,7 @@ fn read_command(kind: &str, key: &str) -> String {
 #[async_trait]
 impl Driver for Redis {
     fn query_hint(&self) -> &'static str {
-        "HGETALL user:1   — satu perintah per baris, Ctrl+Enter untuk menjalankan"
+        "HGETALL user:1   — one command per line, Ctrl+Enter to run"
     }
 
     fn context_label(&self) -> Option<&'static str> {
@@ -233,24 +233,24 @@ impl Driver for Redis {
 
     fn builtin_actions(&self) -> Vec<ActionSpec> {
         vec![
-            ActionSpec::query("Info server", "INFO (semua bagian)", "INFO"),
-            ActionSpec::query("Pemakaian memori", "INFO memory", "INFO memory"),
-            ActionSpec::query("Jumlah key", "DBSIZE pada DB yang dipilih", "DBSIZE").toast(),
-            ActionSpec::query("Klien terhubung", "CLIENT LIST", "CLIENT LIST"),
+            ActionSpec::query("Info server", "INFO (all sections)", "INFO"),
+            ActionSpec::query("Memory usage", "INFO memory", "INFO memory"),
+            ActionSpec::query("Key count", "DBSIZE on the selected DB", "DBSIZE").toast(),
+            ActionSpec::query("Connected clients", "CLIENT LIST", "CLIENT LIST"),
             ActionSpec::query("Slow log", "SLOWLOG GET 50", "SLOWLOG GET 50"),
             ActionSpec::query(
-                "Simpan snapshot (BGSAVE)",
-                "Tulis RDB di background",
+                "Save snapshot (BGSAVE)",
+                "Write an RDB file in the background",
                 "BGSAVE",
             )
             .toast(),
-            ActionSpec::query("Hapus key", "DEL key", "DEL {{key}}")
+            ActionSpec::query("Delete key", "DEL key", "DEL {{key}}")
                 .danger()
                 .toast(),
-            ActionSpec::query("Kosongkan DB aktif", "FLUSHDB", "FLUSHDB")
+            ActionSpec::query("Flush current DB", "FLUSHDB", "FLUSHDB")
                 .danger()
                 .toast(),
-            ActionSpec::query("Kosongkan semua DB", "FLUSHALL", "FLUSHALL")
+            ActionSpec::query("Flush all DBs", "FLUSHALL", "FLUSHALL")
                 .danger()
                 .toast(),
         ]
@@ -377,7 +377,7 @@ impl Driver for Redis {
 
     async fn script(&self, path: &[String], kind: ScriptKind) -> Result<Preview> {
         let ([db, key], ScriptKind::Select | ScriptKind::Drop) = (path, kind) else {
-            bail!("script {} tidak tersedia untuk objek ini", kind.label())
+            bail!("script {} is not available for this object", kind.label())
         };
         let k = shell_words::quote(key);
         Ok(Preview {
@@ -412,8 +412,8 @@ impl Driver for Redis {
                 let idx = self.db_index(Some(db))?;
                 let size = text(&self.cmd(idx, &[s("DBSIZE")]).await?);
                 vec![PropSection::rows(
-                    "Umum",
-                    vec![("Database".into(), db.clone()), ("Jumlah key".into(), size)],
+                    "General",
+                    vec![("Database".into(), db.clone()), ("Key count".into(), size)],
                 )]
             }
             [db, key] => {
@@ -430,19 +430,19 @@ impl Driver for Redis {
                 };
                 let mut rows = vec![
                     ("Key".to_string(), key.clone()),
-                    ("Tipe".into(), ty.clone()),
+                    ("Type".into(), ty.clone()),
                 ];
                 let probes: Vec<(&str, Vec<String>)> = [
-                    ("TTL (detik)", vec![s("TTL"), key.clone()]),
+                    ("TTL (seconds)", vec![s("TTL"), key.clone()]),
                     ("Encoding", vec![s("OBJECT"), s("ENCODING"), key.clone()]),
                     (
-                        "Idle (detik)",
+                        "Idle (seconds)",
                         vec![s("OBJECT"), s("IDLETIME"), key.clone()],
                     ),
-                    ("Memori (byte)", vec![s("MEMORY"), s("USAGE"), key.clone()]),
+                    ("Memory (bytes)", vec![s("MEMORY"), s("USAGE"), key.clone()]),
                 ]
                 .into_iter()
-                .chain(len_cmd.map(|c| ("Panjang", vec![s(c), key.clone()])))
+                .chain(len_cmd.map(|c| ("Length", vec![s(c), key.clone()])))
                 .collect();
                 for (label, args) in probes {
                     // Some commands may be disabled (e.g. MEMORY on managed servers).
@@ -454,7 +454,7 @@ impl Driver for Redis {
                 }
                 vec![PropSection::rows("Key", rows)]
             }
-            _ => bail!("tidak ada properti untuk objek ini"),
+            _ => bail!("no properties for this object"),
         })
     }
 
@@ -466,12 +466,12 @@ impl Driver for Redis {
             .filter(|l| !l.is_empty() && !l.starts_with("//"))
             .collect();
         if lines.is_empty() {
-            bail!("tidak ada perintah");
+            bail!("no command");
         }
         let mut notes = Vec::new();
         let mut last = None;
         for line in &lines {
-            let mut args = shell_words::split(line).context("tanda kutip tidak seimbang")?;
+            let mut args = shell_words::split(line).context("unbalanced quotes")?;
             // `#read <key>`: run the right read command for the key's type.
             if args.first().map(String::as_str) == Some("#read") && args.len() == 2 {
                 let kind = text(&self.cmd(db, &["TYPE".into(), args[1].clone()]).await?);
@@ -542,7 +542,7 @@ mod tests {
     }
 
     #[tokio::test]
-    #[ignore = "butuh pod redis berjalan"]
+    #[ignore = "needs the redis pod running"]
     async fn live_roundtrip() {
         let (cfg, _) = crate::config::load().unwrap();
         let c = cfg.connections.iter().find(|c| c.kind == "redis").unwrap();
@@ -560,14 +560,9 @@ mod tests {
             props[0]
                 .rows
                 .iter()
-                .any(|(k, v)| k == "Tipe" && v == "string")
+                .any(|(k, v)| k == "Type" && v == "string")
         );
-        assert!(
-            props[0]
-                .rows
-                .iter()
-                .any(|(k, v)| k == "Panjang" && v == "5")
-        );
+        assert!(props[0].rows.iter().any(|(k, v)| k == "Length" && v == "5"));
         assert!(
             d.properties(&[])
                 .await

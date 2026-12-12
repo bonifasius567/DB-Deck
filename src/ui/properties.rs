@@ -1,4 +1,4 @@
-//! "Properti" tab: sections from `Driver::properties` for one browser node.
+//! "Properties" tab: sections from `Driver::properties` for one browser node.
 
 use std::rc::Rc;
 
@@ -23,7 +23,7 @@ impl PropertiesPage {
         let widget = gtk::Box::new(gtk::Orientation::Vertical, 0);
         let bar = gtk::Box::new(gtk::Orientation::Horizontal, 6);
         bar.add_css_class("toolbar-row");
-        let refresh = icon_button("view-refresh-symbolic", "Muat ulang properti");
+        let refresh = icon_button("view-refresh-symbolic", "Reload properties");
         let what = if node.path.is_empty() {
             format!("{} · {}", ctx.conn.name, ctx.conn.address())
         } else {
@@ -70,7 +70,7 @@ impl PropertiesPage {
                 Err(e) => {
                     let msg = format!("{e:#}");
                     sections.push(PropSection::rows(
-                        "Gagal memuat",
+                        "Could not load",
                         vec![("Error".into(), msg)],
                     ));
                 }
@@ -83,17 +83,17 @@ impl PropertiesPage {
     fn connection_section(&self) -> PropSection {
         let c = &self.ctx.conn;
         let mut rows = vec![
-            ("Nama".to_string(), c.name.clone()),
-            ("Jenis".into(), c.kind.clone()),
-            ("Alamat".into(), c.address()),
+            ("Name".to_string(), c.name.clone()),
+            ("Type".into(), c.kind.clone()),
+            ("Address".into(), c.address()),
         ];
         let opt =
             |label: &str, v: &Option<String>| v.as_ref().map(|v| (label.to_string(), v.clone()));
         rows.extend(opt("User", &c.user));
-        rows.extend(opt("Database default", &c.database));
+        rows.extend(opt("Default database", &c.database));
         rows.extend(opt("Pod", &c.pod));
         rows.extend(opt("Container", &c.container));
-        PropSection::rows("Koneksi (config.toml)", rows)
+        PropSection::rows("Connection (config.toml)", rows)
     }
 }
 
@@ -144,7 +144,7 @@ fn build(sections: &[PropSection]) -> adw::PreferencesPage {
         }
         if let Some(t) = &s.table {
             if t.rows.is_empty() {
-                group.set_description(Some("(kosong)"));
+                group.set_description(Some("(empty)"));
             } else {
                 let grid = result_grid(t);
                 let scroll = gtk::ScrolledWindow::builder()

@@ -1,4 +1,4 @@
-//! "Perawatan" tab: server info, pod control, built-in and custom actions.
+//! "Maintenance" tab: server info, pod control, built-in and custom actions.
 
 use std::rc::Rc;
 
@@ -31,7 +31,7 @@ impl MaintenancePage {
         // ── server ──
         let server = adw::PreferencesGroup::builder().title("Server").build();
         let addr = adw::ActionRow::builder()
-            .title("Alamat")
+            .title("Address")
             .subtitle(glib_escape(&format!(
                 "{} · {}",
                 ctx.conn.kind,
@@ -42,12 +42,12 @@ impl MaintenancePage {
         server.add(&addr);
 
         let version_row = adw::ActionRow::builder()
-            .title("Versi")
-            .subtitle("Belum dicek")
+            .title("Version")
+            .subtitle("Not checked yet")
             .subtitle_lines(2)
             .build();
         version_row.add_prefix(&gtk::Image::from_icon_name("dialog-information-symbolic"));
-        let ping = row_button("Tes koneksi", false);
+        let ping = row_button("Test Connection", false);
         version_row.add_suffix(&ping);
         server.add(&version_row);
 
@@ -70,7 +70,7 @@ impl MaintenancePage {
         let db_field: DbField = match ctx.driver.context_label() {
             Some(label) => {
                 let entry = adw::EntryRow::builder()
-                    .title(format!("{label} untuk aksi"))
+                    .title(format!("{label} for actions"))
                     .text(ctx.conn.database.clone().unwrap_or_default())
                     .build();
                 entry.add_prefix(&gtk::Image::from_icon_name("drive-harddisk-symbolic"));
@@ -92,9 +92,9 @@ impl MaintenancePage {
         };
         if !builtin.is_empty() {
             let group = adw::PreferencesGroup::builder()
-                .title("Aksi bawaan")
+                .title("Built-in Actions")
                 .description(
-                    "Disediakan driver. Sembunyikan dengan builtin_actions = false di config.toml.",
+                    "Provided by the driver. Hide them with builtin_actions = false in config.toml.",
                 )
                 .build();
             for spec in builtin {
@@ -104,13 +104,13 @@ impl MaintenancePage {
         }
 
         let custom = adw::PreferencesGroup::builder()
-            .title("Aksi kustom")
-            .description("Dari [[connection.action]] di config.toml")
+            .title("Custom Actions")
+            .description("From [[connection.action]] in config.toml")
             .build();
         if ctx.conn.actions.is_empty() {
             let row = adw::ActionRow::builder()
-                .title("Belum ada aksi kustom")
-                .subtitle("Tambahkan [[connection.action]] lalu muat ulang konfigurasi (Ctrl+R)")
+                .title("No custom actions yet")
+                .subtitle("Add a [[connection.action]], then reload the configuration (Ctrl+R)")
                 .build();
             custom.add(&row);
         }
@@ -135,7 +135,7 @@ impl MaintenancePage {
     }
 
     pub fn check_version(self: &Rc<Self>) {
-        self.version_row.set_subtitle("Menghubungkan…");
+        self.version_row.set_subtitle("Connecting…");
         let driver = self.ctx.driver.clone();
         let this = self.clone();
         runtime::spawn(async move { driver.ping().await }, move |res| match res {
@@ -185,7 +185,7 @@ fn action_row(
     } else {
         icon
     }));
-    let button = row_button("Jalankan", spec.danger);
+    let button = row_button("Run", spec.danger);
     row.add_suffix(&button);
     row.set_activatable_widget(Some(&button));
 

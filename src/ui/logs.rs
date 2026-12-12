@@ -24,25 +24,25 @@ impl LogsPage {
         let widget = gtk::Box::new(gtk::Orientation::Vertical, 0);
         let bar = gtk::Box::new(gtk::Orientation::Horizontal, 6);
         bar.add_css_class("toolbar-row");
-        let refresh = icon_button("view-refresh-symbolic", "Muat ulang log");
+        let refresh = icon_button("view-refresh-symbolic", "Reload log");
         let follow = gtk::ToggleButton::builder()
             .icon_name("media-playback-start-symbolic")
-            .tooltip_text("Ikuti (refresh tiap 3 detik)")
+            .tooltip_text("Follow (refresh every 3 seconds)")
             .build();
         follow.add_css_class("flat");
         let lines = gtk::SpinButton::with_range(50.0, 10_000.0, 50.0);
         lines.set_value(ctx.ui.log_lines as f64);
-        lines.set_tooltip_text(Some("Jumlah baris terakhir"));
+        lines.set_tooltip_text(Some("Number of last lines"));
         let title = dim_label(&match &ctx.conn.container {
             Some(c) => format!("podman logs {c}"),
-            None => "Tidak ada `container` di config.toml untuk koneksi ini".into(),
+            None => "This connection has no `container` in config.toml".into(),
         });
         title.set_hexpand(true);
-        let copy = icon_button("edit-copy-symbolic", "Salin log");
+        let copy = icon_button("edit-copy-symbolic", "Copy log");
         bar.append(&refresh);
         bar.append(&follow);
         bar.append(&title);
-        bar.append(&dim_label("Baris"));
+        bar.append(&dim_label("Lines"));
         bar.append(&lines);
         bar.append(&copy);
         widget.append(&bar);
@@ -108,7 +108,7 @@ impl LogsPage {
         runtime::spawn(podman::logs(container, lines), move |res| {
             this.loading.set(false);
             let text = match res {
-                Ok(t) if t.trim().is_empty() => "(log kosong)".to_string(),
+                Ok(t) if t.trim().is_empty() => "(log is empty)".to_string(),
                 Ok(t) => t,
                 Err(e) => format!("{e:#}"),
             };

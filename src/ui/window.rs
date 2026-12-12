@@ -53,11 +53,15 @@ impl Window {
 
         // ── sidebar ──
         let menu = gio::Menu::new();
-        menu.append(Some("Muat ulang konfigurasi"), Some("win.reload"));
+        menu.append(Some("Add Connection…"), Some("win.add-connection"));
+        menu.append(Some("Reload Configuration"), Some("win.reload"));
         menu.append(Some("Edit config.toml"), Some("win.edit-config"));
-        menu.append(Some("Buka folder konfigurasi"), Some("win.open-config-dir"));
-        menu.append(Some("Pintasan keyboard"), Some("win.shortcuts"));
-        menu.append(Some("Tentang DB Deck"), Some("win.about"));
+        menu.append(
+            Some("Open Configuration Folder"),
+            Some("win.open-config-dir"),
+        );
+        menu.append(Some("Keyboard Shortcuts"), Some("win.shortcuts"));
+        menu.append(Some("About DB Deck"), Some("win.about"));
         let menu_button = gtk::MenuButton::builder()
             .icon_name("open-menu-symbolic")
             .menu_model(&menu)
@@ -67,8 +71,11 @@ impl Window {
             .title_widget(&adw::WindowTitle::new("DB Deck", "Object Explorer"))
             .build();
         side_header.pack_end(&menu_button);
-        let refresh = super::icon_button("view-refresh-symbolic", "Cek status pod");
+        let refresh = super::icon_button("view-refresh-symbolic", "Check pod status");
         side_header.pack_start(&refresh);
+        let add_conn = super::icon_button("list-add-symbolic", "Add connection");
+        add_conn.set_action_name(Some("win.add-connection"));
+        side_header.pack_start(&add_conn);
         let side_toolbar = adw::ToolbarView::new();
         side_toolbar.add_top_bar(&side_header);
         side_toolbar.set_content(Some(&explorer.widget));
@@ -80,10 +87,10 @@ impl Window {
         // ── content: tabs ──
         let status = adw::StatusPage::builder()
             .icon_name("drive-harddisk-symbolic")
-            .title("Belum ada tab")
+            .title("No Tabs Open")
             .description(
-                "Klik dua kali tabel di Object Explorer, klik kanan untuk menu objek,\n\
-                 atau tekan Ctrl+N untuk query baru.",
+                "Double-click a table in the Object Explorer, right-click an object for its menu,\n\
+                 or press Ctrl+N for a new query.",
             )
             .build();
         let stack = gtk::Stack::new();
@@ -91,7 +98,7 @@ impl Window {
         stack.add_named(&tabs.view, Some("tabs"));
         let title = adw::WindowTitle::new("DB Deck", "");
         let header = adw::HeaderBar::builder().title_widget(&title).build();
-        let new_query = super::icon_button("tab-new-symbolic", "Query baru (Ctrl+N)");
+        let new_query = super::icon_button("tab-new-symbolic", "New query (Ctrl+N)");
         new_query.set_action_name(Some("win.new-query"));
         header.pack_start(&new_query);
         let tab_bar = adw::TabBar::builder()
@@ -224,6 +231,24 @@ impl Window {
         add("new-query", Box::new(move || t.new_query()));
         let t = self.clone();
         add("close-tab", Box::new(move || t.tabs.close_current()));
+        let t = self.clone();
+        add("add-connection", Box::new(move || t.add_connection()));
+        let remove = gio::SimpleAction::new("remove-connection", Some(glib::VariantTy::STRING));
+        let t = self.clone();
+        remove.connect_activate(move |_, v| {
+            if let Some(id) = v.and_then(|v| v.str()) {
+                t.confirm_remove_connection(id);
+            }
+        });
+        self.window.add_action(&remove);
+        let edit = gio::SimpleAction::new("edit-connection", Some(glib::VariantTy::STRING));
+        let t = self.clone();
+        edit.connect_activate(move |_, v| {
+            if let Some(id) = v.and_then(|v| v.str()) {
+                t.edit_connection(id);
+            }
+        });
+        self.window.add_action(&edit);
         if let Some(app) = self.window.application() {
             app.set_accels_for_action("win.reload", &["<Ctrl>r"]);
             app.set_accels_for_action("win.new-query", &["<Ctrl>n", "<Ctrl>t"]);
@@ -249,8 +274,111 @@ impl Window {
             }
             None => self
                 .toasts
-                .add_toast(adw::Toast::new("Belum ada koneksi di config.toml")),
+                .add_toast(adw::Toast::new("There are no connections in config.toml")),
         }
+    }
+
+    fn add_connection(self: &Rc<Self>) {
+        let existing = self
+            .state
+            .borrow()
+            .ctxs
+            .iter()
+            .map(|c| c.conn.id.clone())
+            .collect();
+        let weak = Rc::downgrade(self);
+        super::conn_dialog::present(
+            &self.window,
+            super::conn_dialog::Mode::Add,
+            existing,
+            Rc::new(move |id| {
+                let Some(t) = weak.upgrade() else { return };
+                t.reload(false);
+                t.explorer.reveal(&id, &[]);
+                t.toasts.add_toast(adw::Toast::new(&glib_escape(&format!(
+                    "Connection '{id}' added to config.toml"
+                ))));
+            }),
+        );
+    }
+
+    /// Edit form for a connection, prefilled from config.toml (raw `${VAR}` values).
+    fn edit_connection(self: &Rc<Self>, id: &str) {
+        let fields = match config::connection_fields(id) {
+            Ok(f) => f,
+            Err(e) => {
+                self.toasts
+                    .add_toast(adw::Toast::new(&glib_escape(&format!("{e:#}"))));
+                return;
+            }
+        };
+        let existing = self
+            .state
+            .borrow()
+            .ctxs
+            .iter()
+            .map(|c| c.conn.id.clone())
+            .collect();
+        let weak = Rc::downgrade(self);
+        super::conn_dialog::present(
+            &self.window,
+            super::conn_dialog::Mode::Edit(Box::new(fields)),
+            existing,
+            Rc::new(move |id| {
+                let Some(t) = weak.upgrade() else { return };
+                t.reload(false);
+                t.explorer.reveal(&id, &[]);
+                t.toasts.add_toast(adw::Toast::new(&glib_escape(&format!(
+                    "Connection '{id}' updated"
+                ))));
+            }),
+        );
+    }
+
+    /// Ask, then remove the connection from config.toml and close its tabs.
+    fn confirm_remove_connection(self: &Rc<Self>, id: &str) {
+        let name = self
+            .state
+            .borrow()
+            .ctxs
+            .iter()
+            .find(|c| c.conn.id == id)
+            .map(|c| c.conn.name.clone())
+            .unwrap_or_else(|| id.to_string());
+        let dialog = adw::AlertDialog::new(
+            Some(&format!("Remove connection \u{201c}{name}\u{201d}?")),
+            Some(&format!(
+                "The [[connection]] entry id = \"{id}\" and its snippets and actions are removed from \
+                 config.toml, and its tabs are closed. The previous version is kept in config.toml.bak.\n\n\
+                 Databases, data and Podman pods are not touched."
+            )),
+        );
+        dialog.add_response("cancel", "Cancel");
+        dialog.add_response("remove", "Remove");
+        dialog.set_response_appearance("remove", adw::ResponseAppearance::Destructive);
+        dialog.set_default_response(Some("cancel"));
+        dialog.set_close_response("cancel");
+        let (t, id) = (self.clone(), id.to_string());
+        dialog.connect_response(None, move |_, r| {
+            if r != "remove" {
+                return;
+            }
+            match config::remove_connection(&id) {
+                Ok(()) => {
+                    t.tabs.close_connection(&id);
+                    t.reload(false);
+                    t.toasts.add_toast(adw::Toast::new(&glib_escape(&format!(
+                        "Connection \u{201c}{name}\u{201d} removed from config.toml"
+                    ))));
+                }
+                Err(e) => {
+                    let toast = adw::Toast::new(&glib_escape(&format!("Could not remove: {e:#}")));
+                    toast.set_timeout(8);
+                    t.toasts.add_toast(toast);
+                }
+            }
+        });
+        dialog.present(Some(&self.window));
     }
 
     fn launch(&self, path: std::path::PathBuf, folder: bool) {
@@ -259,7 +387,7 @@ impl Window {
         let done = move |r: Result<(), glib::Error>| {
             if let Err(e) = r {
                 toasts.add_toast(adw::Toast::new(&glib_escape(&format!(
-                    "Gagal membuka: {e}"
+                    "Could not open: {e}"
                 ))));
             }
         };
@@ -275,7 +403,7 @@ impl Window {
             .application_name("DB Deck")
             .application_icon("drive-harddisk-symbolic")
             .version(env!("CARGO_PKG_VERSION"))
-            .comments("Kelola database lokal di pod Podman: PostgreSQL, SQL Server, MongoDB, Redis, Kafka.")
+            .comments("Manage local databases in Podman pods: PostgreSQL, SQL Server, MongoDB, Redis, Kafka.")
             .license_type(gtk::License::MitX11)
             .build();
         about.present(Some(&self.window));
@@ -285,22 +413,22 @@ impl Window {
         let rows = [
             (
                 "Ctrl+N / Ctrl+T",
-                "Query baru (koneksi/database yang dipilih)",
+                "New query (for the selected connection/database)",
             ),
-            ("Ctrl+Enter / F5", "Jalankan query (atau teks yang dipilih)"),
-            ("Ctrl+W", "Tutup tab"),
-            ("Ctrl+Tab / Ctrl+PgUp/PgDn", "Pindah tab"),
+            ("Ctrl+Enter / F5", "Run the query (or the selected text)"),
+            ("Ctrl+W", "Close tab"),
+            ("Ctrl+Tab / Ctrl+PgUp/PgDn", "Switch tabs"),
             (
-                "Enter / klik dua kali",
-                "Buka tabel (Select Top N) atau buka/tutup cabang",
+                "Enter / double-click",
+                "Open a table (Select Top N) or expand/collapse a node",
             ),
             (
-                "Klik kanan / Menu / Shift+F10",
-                "Menu objek: script, properti, refresh, pod",
+                "Right-click / Menu / Shift+F10",
+                "Object menu: scripts, properties, refresh, pod",
             ),
-            ("F5 di pohon", "Refresh node yang dipilih"),
-            ("Ctrl+R", "Muat ulang config.toml dan style.css"),
-            ("Ctrl+Q", "Keluar"),
+            ("F5 in the tree", "Refresh the selected node"),
+            ("Ctrl+R", "Reload config.toml and style.css"),
+            ("Ctrl+Q", "Quit"),
         ];
         let group = adw::PreferencesGroup::new();
         for (keys, what) in rows {
@@ -316,7 +444,7 @@ impl Window {
         toolbar.add_top_bar(&adw::HeaderBar::new());
         toolbar.set_content(Some(&page));
         let dialog = adw::Dialog::builder()
-            .title("Pintasan keyboard")
+            .title("Keyboard Shortcuts")
             .content_width(560)
             .content_height(520)
             .child(&toolbar)
@@ -327,6 +455,11 @@ impl Window {
     /// (Re)load config.toml and the user stylesheet, rebuilding the tree.
     /// Open tabs keep working with the connection settings they were opened with.
     pub fn load_config(self: &Rc<Self>) {
+        self.reload(true);
+    }
+
+    /// `announce`: show "Configuration reloaded" (callers with their own message pass false).
+    fn reload(self: &Rc<Self>, announce: bool) {
         let css_path = config::user_css_path();
         if css_path.exists() {
             self.css_user.load_from_path(&css_path);
@@ -338,10 +471,10 @@ impl Window {
         let (cfg, warnings) = match config::load() {
             Ok(v) => v,
             Err(e) => {
-                let msg = format!("Konfigurasi tidak valid: {e:#}");
+                let msg = format!("Invalid configuration: {e:#}");
                 eprintln!("dbdeck: {msg}");
-                let dialog = adw::AlertDialog::new(Some("Gagal memuat config.toml"), Some(&msg));
-                dialog.add_response("ok", "Tutup");
+                let dialog = adw::AlertDialog::new(Some("Could not load config.toml"), Some(&msg));
+                dialog.add_response("ok", "Close");
                 dialog.present(Some(&self.window));
                 return;
             }
@@ -387,16 +520,16 @@ impl Window {
         drop(state);
 
         self.poll_pods();
-        if reloading && warnings.is_empty() {
+        if announce && reloading && warnings.is_empty() {
             self.toasts
-                .add_toast(adw::Toast::new("Konfigurasi dimuat ulang"));
+                .add_toast(adw::Toast::new("Configuration reloaded"));
         }
     }
 
     /// `podman pod <action>` for a connection, shared by the tree menu, banners and Maintenance.
     fn pod_action(self: &Rc<Self>, ctx: Rc<Ctx>, action: &'static str) {
         let Some(pod) = ctx.conn.pod.clone() else {
-            ctx.toast("Koneksi ini tidak punya `pod` di config.toml");
+            ctx.toast("This connection has no `pod` in config.toml");
             return;
         };
         let driver = ctx.driver.clone();
@@ -411,7 +544,7 @@ impl Window {
             },
             move |r| {
                 match r {
-                    Ok(()) => ctx.toast(format!("Pod {}: {action} selesai", ctx.conn.name)),
+                    Ok(()) => ctx.toast(format!("Pod {}: {action} done", ctx.conn.name)),
                     Err(e) => ctx.error(&e),
                 }
                 if let Some(t) = weak.upgrade() {
@@ -451,7 +584,7 @@ impl Window {
                     .insert(ctx.conn.id.clone(), st);
                 if old.is_some_and(|o| !o.is_up()) && st.is_up() {
                     ctx.toast(format!(
-                        "{} berjalan — server mungkin butuh beberapa detik untuk siap",
+                        "{} is running — the server may need a few seconds to be ready",
                         ctx.conn.name
                     ));
                 }

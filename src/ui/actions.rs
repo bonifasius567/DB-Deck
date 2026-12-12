@@ -66,10 +66,10 @@ pub async fn run(ctx: Rc<Ctx>, spec: ActionSpec, database: Option<String>, open_
                 None
             };
             if spec.kind == ActionKind::Exec && container.is_none() {
-                ctx.toast("Aksi exec butuh `container` di config.toml");
+                ctx.toast("Exec actions need a `container` in config.toml");
                 return;
             }
-            ctx.toast(format!("Menjalankan: {}…", spec.label));
+            ctx.toast(format!("Running: {}…", spec.label));
             let result = runtime::run(async move {
                 match container {
                     Some(c) => podman::exec(c, command).await,
@@ -82,7 +82,7 @@ pub async fn run(ctx: Rc<Ctx>, spec: ActionSpec, database: Option<String>, open_
                 Err(e) => return ctx.error(&e),
             };
             if !out.success {
-                show_output(&ctx, &format!("{} (gagal)", spec.label), &out.combined());
+                show_output(&ctx, &format!("{} (failed)", spec.label), &out.combined());
                 return;
             }
             match (spec.output, save_path) {
@@ -119,7 +119,7 @@ async fn prompt(ctx: &Ctx, spec: &ActionSpec) -> Option<String> {
     }
     let body = if spec.danger {
         format!(
-            "{}\n\nTindakan ini bisa menghapus data dan tidak bisa dibatalkan.",
+            "{}\n\nThis can delete data and cannot be undone.",
             if spec.description.is_empty() {
                 &spec.command
             } else {
@@ -130,7 +130,7 @@ async fn prompt(ctx: &Ctx, spec: &ActionSpec) -> Option<String> {
         spec.description.clone()
     };
     let dialog = adw::AlertDialog::new(Some(&spec.label), Some(&body));
-    dialog.add_responses(&[("cancel", "Batal"), ("run", "Jalankan")]);
+    dialog.add_responses(&[("cancel", "Cancel"), ("run", "Run")]);
     dialog.set_close_response("cancel");
     dialog.set_default_response(Some("run"));
     dialog.set_response_appearance(
@@ -176,7 +176,7 @@ async fn prompt(ctx: &Ctx, spec: &ActionSpec) -> Option<String> {
         .map(|(n, e)| (n.clone(), e.text().to_string()))
         .collect();
     if let Some((name, _)) = values.iter().find(|(_, v)| v.trim().is_empty()) {
-        ctx.toast(format!("'{name}' belum diisi"));
+        ctx.toast(format!("'{name}' is empty"));
         return None;
     }
     Some(spec.fill(&values))
@@ -184,7 +184,7 @@ async fn prompt(ctx: &Ctx, spec: &ActionSpec) -> Option<String> {
 
 pub async fn ask_save_path(ctx: &Ctx, initial_name: &str) -> Option<PathBuf> {
     let dialog = gtk::FileDialog::builder()
-        .title("Simpan ke")
+        .title("Save To")
         .initial_name(initial_name)
         .modal(true)
         .build();
@@ -202,24 +202,24 @@ pub async fn ask_save_path(ctx: &Ctx, initial_name: &str) -> Option<PathBuf> {
 fn write_file(ctx: &Ctx, path: &PathBuf, bytes: &[u8]) {
     match std::fs::write(path, bytes) {
         Ok(()) => ctx.toast(format!(
-            "Tersimpan: {} ({})",
+            "Saved: {} ({})",
             path.display(),
             glib::format_size(bytes.len() as u64)
         )),
-        Err(e) => ctx.error(&anyhow::anyhow!("menulis {}: {e}", path.display())),
+        Err(e) => ctx.error(&anyhow::anyhow!("writing {}: {e}", path.display())),
     }
 }
 
 /// Dialog with scrollable monospace output and a copy button.
 pub fn show_output(ctx: &Ctx, title: &str, text: &str) {
     let text = if text.trim().is_empty() {
-        "(tidak ada output)"
+        "(no output)"
     } else {
         text
     };
     let (scroll, _) = text_viewer(text);
     let header = adw::HeaderBar::new();
-    let copy = super::icon_button("edit-copy-symbolic", "Salin");
+    let copy = super::icon_button("edit-copy-symbolic", "Copy");
     let owned = text.to_string();
     copy.connect_clicked(move |b| b.clipboard().set_text(&owned));
     header.pack_start(&copy);
@@ -235,7 +235,8 @@ pub fn show_output(ctx: &Ctx, title: &str, text: &str) {
     dialog.present(Some(&ctx.toasts));
 }
 
-fn slug(s: &str) -> String {
+/// Lowercase ASCII slug: `"Backup App!"` → `"backup-app"`.
+pub(super) fn slug(s: &str) -> String {
     let mut out = String::new();
     for c in s.to_lowercase().chars() {
         if c.is_ascii_alphanumeric() {

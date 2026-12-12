@@ -60,7 +60,7 @@ pub trait Driver: Send + Sync {
 
     /// Generate a script for a node. It is opened in a new Query tab, never run directly.
     async fn script(&self, _path: &[String], kind: ScriptKind) -> Result<Preview> {
-        bail!("script {} tidak tersedia untuk objek ini", kind.label())
+        bail!("script {} is not available for this object", kind.label())
     }
 
     /// Sections for the Properties tab of a node; `[]` is the server itself.
@@ -68,9 +68,9 @@ pub trait Driver: Send + Sync {
         match path {
             [] => Ok(vec![PropSection::rows(
                 "Server",
-                vec![("Versi".into(), self.ping().await?)],
+                vec![("Version".into(), self.ping().await?)],
             )]),
-            _ => bail!("tidak ada properti untuk objek ini"),
+            _ => bail!("this object has no properties"),
         }
     }
 
@@ -99,7 +99,7 @@ struct NoDriver(String);
 #[async_trait]
 impl Driver for NoDriver {
     fn query_hint(&self) -> &'static str {
-        "Koneksi ini tidak punya driver database."
+        "This connection has no database driver."
     }
 
     fn context_label(&self) -> Option<&'static str> {
@@ -122,10 +122,10 @@ impl Driver for NoDriver {
 impl NoDriver {
     fn fail<T>(&self) -> Result<T> {
         if self.0 == "none" {
-            bail!("koneksi ini hanya untuk kontrol pod (kind = \"none\")")
+            bail!("this connection only controls a pod (kind = \"none\")")
         }
         bail!(
-            "jenis database '{}' belum didukung — tambahkan driver di src/driver/",
+            "database kind '{}' is not supported yet — add a driver in src/driver/",
             self.0
         )
     }
@@ -138,7 +138,7 @@ pub(crate) async fn with_timeout<T>(
 ) -> Result<T> {
     match tokio::time::timeout(std::time::Duration::from_secs(8), fut).await {
         Ok(r) => r,
-        Err(_) => bail!("{what}: timeout (server belum siap atau pod berhenti?)"),
+        Err(_) => bail!("{what}: timeout (server not ready yet, or the pod is stopped?)"),
     }
 }
 
@@ -192,7 +192,7 @@ pub(crate) fn dml(
             .map(|c| format!("{} = ...", quote(&c.name)))
             .collect();
         if k.is_empty() {
-            "<kolom> = ...".to_string()
+            "<column> = ...".to_string()
         } else {
             k.join(" AND ")
         }
@@ -225,13 +225,13 @@ pub(crate) fn dml(
         ScriptKind::Update => {
             let set: Vec<&DmlColumn> = writable.iter().copied().filter(|c| !c.pk).collect();
             format!(
-                "UPDATE {q} SET\n{}\nWHERE {} -- ganti dengan kondisi, mis. {keys}\n;",
+                "UPDATE {q} SET\n{}\nWHERE {} -- replace with a condition, e.g. {keys}\n;",
                 values(&set, true),
                 d.never
             )
         }
         ScriptKind::Delete => format!(
-            "DELETE FROM {q}\nWHERE {} -- ganti dengan kondisi, mis. {keys}\n;",
+            "DELETE FROM {q}\nWHERE {} -- replace with a condition, e.g. {keys}\n;",
             d.never
         ),
         _ => String::new(),

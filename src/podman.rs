@@ -21,11 +21,11 @@ pub enum PodState {
 impl PodState {
     pub fn label(self) -> &'static str {
         match self {
-            PodState::Running => "Berjalan",
-            PodState::Degraded => "Sebagian berjalan",
-            PodState::Stopped => "Berhenti",
-            PodState::Missing => "Pod tidak ada",
-            PodState::Unknown => "Tidak diketahui",
+            PodState::Running => "Running",
+            PodState::Degraded => "Partly running",
+            PodState::Stopped => "Stopped",
+            PodState::Missing => "Pod missing",
+            PodState::Unknown => "Unknown",
         }
     }
 

@@ -74,7 +74,7 @@ impl Kafka {
             client
                 .partition_client(topic.to_string(), partition, UnknownTopicHandling::Error)
                 .await
-                .with_context(|| format!("topic '{topic}' partisi {partition}"))
+                .with_context(|| format!("topic '{topic}' partition {partition}"))
         })
         .await
     }
@@ -140,18 +140,20 @@ impl Kafka {
             rows,
             self.limit,
         );
-        r.message = format!("{} — partisi {partition}, offset {lo}..{hi}", r.message);
+        r.message = format!("{} — partition {partition}, offset {lo}..{hi}", r.message);
         Ok(r)
     }
 }
 
-const HELP: &str = "perintah Kafka: topics | describe <topic> | consume <topic> [jumlah] [partisi] | \
-                    produce <topic> <value> [key] [partisi] | create-topic <nama> [partisi] [replikasi] | \
-                    delete-topic <nama>";
+const HELP: &str = "Kafka commands: topics | describe <topic> | consume <topic> [count] [partition] | \
+                    produce <topic> <value> [key] [partition] | create-topic <name> [partitions] [replication] | \
+                    delete-topic <name>";
 
 fn num<T: std::str::FromStr>(args: &[String], i: usize, default: T) -> Result<T> {
     match args.get(i) {
-        Some(s) => s.parse().map_err(|_| anyhow::anyhow!("'{s}' bukan angka")),
+        Some(s) => s
+            .parse()
+            .map_err(|_| anyhow::anyhow!("'{s}' is not a number")),
         None => Ok(default),
     }
 }
@@ -169,29 +171,33 @@ impl Driver for Kafka {
     fn builtin_actions(&self) -> Vec<ActionSpec> {
         vec![
             ActionSpec::query(
-                "Daftar topic",
-                "Semua topic beserta jumlah partisi",
+                "List topics",
+                "Every topic with its partition count",
                 "topics",
             ),
-            ActionSpec::query("Detail topic", "Offset tiap partisi", "describe {{topic}}"),
             ActionSpec::query(
-                "Baca pesan terakhir",
-                "consume 50 pesan terakhir dari partisi 0",
+                "Topic details",
+                "Offsets of every partition",
+                "describe {{topic}}",
+            ),
+            ActionSpec::query(
+                "Read latest messages",
+                "consume the last 50 messages from partition 0",
                 "consume {{topic}} 50",
             ),
             ActionSpec::query(
-                "Kirim pesan",
-                "produce ke partisi 0",
+                "Send message",
+                "produce to partition 0",
                 "produce {{topic}} {{value}}",
             )
             .toast(),
             ActionSpec::query(
-                "Buat topic",
-                "create-topic dengan jumlah partisi tertentu (replikasi 1)",
-                "create-topic {{topic}} {{partisi}}",
+                "Create topic",
+                "create-topic with a given partition count (replication 1)",
+                "create-topic {{topic}} {{partitions}}",
             )
             .toast(),
-            ActionSpec::query("Hapus topic", "delete-topic", "delete-topic {{topic}}")
+            ActionSpec::query("Delete topic", "delete-topic", "delete-topic {{topic}}")
                 .danger()
                 .toast(),
         ]
@@ -214,7 +220,7 @@ impl Driver for Kafka {
                 .into_iter()
                 .map(|(name, parts)| {
                     Node::new(path, name, NodeKind::Topic, true)
-                        .detail(format!("{} partisi", parts.len()))
+                        .detail(format!("{} partitions", parts.len()))
                 })
                 .collect(),
             [topic] => {
@@ -228,7 +234,7 @@ impl Driver for Kafka {
                 let mut out = Vec::new();
                 for p in parts {
                     let detail = match self.offsets(topic, p).await {
-                        Ok((lo, hi)) => format!("offset {lo}..{hi} ({} pesan)", hi - lo),
+                        Ok((lo, hi)) => format!("offset {lo}..{hi} ({} messages)", hi - lo),
                         Err(e) => format!("error: {e}"),
                     };
                     out.push(
@@ -265,14 +271,14 @@ impl Driver for Kafka {
 
     async fn script(&self, path: &[String], kind: ScriptKind) -> Result<Preview> {
         let [topic] = path else {
-            bail!("script tidak tersedia untuk objek ini")
+            bail!("no script available for this object")
         };
         let t = shell_words::quote(topic);
         let text = match kind {
             ScriptKind::Select => format!("consume {t} 50"),
             ScriptKind::Insert => format!("produce {t} '<value>' '<key>'"),
             ScriptKind::Drop => format!("delete-topic {t}"),
-            _ => bail!("script {} tidak tersedia untuk topic", kind.label()),
+            _ => bail!("script {} is not available for a topic", kind.label()),
         };
         Ok(Preview {
             database: None,
@@ -289,13 +295,13 @@ impl Driver for Kafka {
                         "Cluster",
                         vec![
                             ("Broker".into(), self.brokers.join(", ")),
-                            ("Jumlah topic".into(), topics.len().to_string()),
+                            ("Topics".into(), topics.len().to_string()),
                         ],
                     ),
                     PropSection::table(
                         "Topic",
                         QueryResult::table(
-                            vec!["topic".into(), "partisi".into()],
+                            vec!["topic".into(), "partitions".into()],
                             topics
                                 .into_iter()
                                 .map(|(n, p)| vec![n, p.len().to_string()])
@@ -312,7 +318,7 @@ impl Driver for Kafka {
                     .into_iter()
                     .find(|(n, _)| n == topic)
                     .map(|t| t.1)
-                    .context("topic tidak ditemukan")?;
+                    .context("topic not found")?;
                 let mut rows = Vec::new();
                 let mut total = 0;
                 for p in &parts {
@@ -329,15 +335,15 @@ impl Driver for Kafka {
                     PropSection::rows(
                         "Topic",
                         vec![
-                            ("Nama".into(), topic.clone()),
-                            ("Partisi".into(), parts.len().to_string()),
-                            ("Pesan tersimpan".into(), total.to_string()),
+                            ("Name".into(), topic.clone()),
+                            ("Partitions".into(), parts.len().to_string()),
+                            ("Stored messages".into(), total.to_string()),
                         ],
                     ),
                     PropSection::table(
-                        "Partisi",
+                        "Partitions",
                         QueryResult::table(
-                            ["partisi", "offset_awal", "offset_akhir", "pesan"]
+                            ["partition", "first_offset", "end_offset", "messages"]
                                 .map(String::from)
                                 .to_vec(),
                             rows,
@@ -346,19 +352,19 @@ impl Driver for Kafka {
                     ),
                 ]
             }
-            _ => bail!("tidak ada properti untuk objek ini"),
+            _ => bail!("no properties for this object"),
         })
     }
 
     async fn execute(&self, _database: Option<&str>, text: &str) -> Result<QueryResult> {
-        let args = shell_words::split(text.trim()).context("tanda kutip tidak seimbang")?;
+        let args = shell_words::split(text.trim()).context("unbalanced quotes")?;
         let Some((cmd, args)) = args.split_first() else {
             bail!(HELP)
         };
         let need = |i: usize, what: &str| -> Result<String> {
             args.get(i)
                 .cloned()
-                .with_context(|| format!("{what} belum diisi — {HELP}"))
+                .with_context(|| format!("{what} is missing — {HELP}"))
         };
         match cmd.as_str() {
             "topics" | "list" => {
@@ -369,7 +375,7 @@ impl Driver for Kafka {
                     .map(|(n, p)| vec![n, p.len().to_string()])
                     .collect();
                 Ok(QueryResult::table(
-                    vec!["topic".into(), "partisi".into()],
+                    vec!["topic".into(), "partitions".into()],
                     rows,
                     self.limit,
                 ))
@@ -382,7 +388,7 @@ impl Driver for Kafka {
                     .into_iter()
                     .find(|(n, _)| *n == topic)
                     .map(|t| t.1)
-                    .with_context(|| format!("topic '{topic}' tidak ada"))?;
+                    .with_context(|| format!("topic '{topic}' does not exist"))?;
                 let mut rows = Vec::new();
                 for p in parts {
                     let (lo, hi) = self.offsets(&topic, p).await?;
@@ -395,10 +401,10 @@ impl Driver for Kafka {
                 }
                 Ok(QueryResult::table(
                     vec![
-                        "partisi".into(),
+                        "partition".into(),
                         "earliest".into(),
                         "latest".into(),
-                        "pesan".into(),
+                        "messages".into(),
                     ],
                     rows,
                     self.limit,
@@ -426,28 +432,28 @@ impl Driver for Kafka {
                 };
                 let offsets = pc.produce(vec![record], Compression::NoCompression).await?;
                 Ok(QueryResult::message(format!(
-                    "Terkirim ke {topic}/{partition} di offset {}",
+                    "Sent to {topic}/{partition} at offset {}",
                     offsets.first().copied().unwrap_or_default()
                 )))
             }
             "create-topic" => {
-                let topic = need(0, "nama topic")?;
+                let topic = need(0, "topic name")?;
                 let partitions = num(args, 1, 1i32)?;
                 let replication = num(args, 2, 1i16)?;
                 let ctl = self.client().await?.controller_client()?;
                 ctl.create_topic(topic.clone(), partitions, replication, 5_000)
                     .await?;
                 Ok(QueryResult::message(format!(
-                    "Topic '{topic}' dibuat ({partitions} partisi)"
+                    "Topic '{topic}' created ({partitions} partitions)"
                 )))
             }
             "delete-topic" => {
-                let topic = need(0, "nama topic")?;
+                let topic = need(0, "topic name")?;
                 let ctl = self.client().await?.controller_client()?;
                 ctl.delete_topic(topic.clone(), 5_000).await?;
-                Ok(QueryResult::message(format!("Topic '{topic}' dihapus")))
+                Ok(QueryResult::message(format!("Topic '{topic}' deleted")))
             }
-            _ => bail!("perintah '{cmd}' tidak dikenal — {HELP}"),
+            _ => bail!("unknown command '{cmd}' — {HELP}"),
         }
     }
 
@@ -461,7 +467,7 @@ mod tests {
     use super::*;
 
     #[tokio::test]
-    #[ignore = "butuh pod kafka berjalan"]
+    #[ignore = "needs the kafka pod running"]
     async fn live_roundtrip() {
         let (cfg, _) = crate::config::load().unwrap();
         let c = cfg.connections.iter().find(|c| c.kind == "kafka").unwrap();
@@ -484,7 +490,7 @@ mod tests {
             props[0]
                 .rows
                 .iter()
-                .any(|(k, v)| k == "Pesan tersimpan" && v == "1")
+                .any(|(k, v)| k == "Stored messages" && v == "1")
         );
         d.properties(&[]).await.unwrap();
         let drop = d

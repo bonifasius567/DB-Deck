@@ -132,7 +132,7 @@ fn reply_table(reply: &Document, limit: usize) -> QueryResult {
         let mut r = docs_table(&docs, limit);
         if cursor.get_i64("id").unwrap_or(0) != 0 {
             r.message
-                .push_str(" (batch pertama; tambahkan \"batchSize\" untuk lebih banyak)");
+                .push_str(" (first batch; add \"batchSize\" for more)");
         }
         return r;
     }
@@ -153,58 +153,62 @@ fn reply_table(reply: &Document, limit: usize) -> QueryResult {
 }
 
 fn parse_command(text: &str) -> Result<Document> {
-    let json: serde_json::Value = serde_json::from_str(text.trim()).context(
-        "perintah MongoDB harus berupa JSON, mis. {\"find\": \"users\", \"filter\": {}}",
-    )?;
+    let json: serde_json::Value = serde_json::from_str(text.trim())
+        .context("a MongoDB command must be JSON, e.g. {\"find\": \"users\", \"filter\": {}}")?;
     match Bson::try_from(json)? {
         Bson::Document(d) => Ok(d),
-        _ => bail!("perintah harus berupa objek JSON {{ ... }}"),
+        _ => bail!("the command must be a JSON object {{ ... }}"),
     }
 }
 
 #[async_trait]
 impl Driver for Mongo {
     fn query_hint(&self) -> &'static str {
-        r#"{"find": "koleksi", "filter": {}, "limit": 50}   — perintah runCommand dalam JSON, Ctrl+Enter"#
+        r#"{"find": "collection", "filter": {}, "limit": 50}   — a runCommand command as JSON, Ctrl+Enter"#
     }
 
     fn builtin_actions(&self) -> Vec<ActionSpec> {
         vec![
             ActionSpec::query(
-                "Statistik database",
-                "dbStats pada database yang dipilih",
+                "Database statistics",
+                "dbStats on the selected database",
                 r#"{"dbStats": 1, "scale": 1024}"#,
             ),
             ActionSpec::query(
-                "Daftar database",
-                "listDatabases dengan ukuran",
+                "List databases",
+                "listDatabases with sizes",
                 r#"{"listDatabases": 1}"#,
             )
             .in_database("admin"),
             ActionSpec::query(
-                "Operasi berjalan",
+                "Running operations",
                 "currentOp",
                 r#"{"currentOp": 1, "active": true}"#,
             )
             .in_database("admin"),
             ActionSpec::query(
-                "Statistik koleksi",
-                "collStats lewat $collStats",
-                r#"{"aggregate": "{{koleksi}}", "pipeline": [{"$collStats": {"storageStats": {"scale": 1024}}}], "cursor": {}}"#,
+                "Collection statistics",
+                "collStats via $collStats",
+                r#"{"aggregate": "{{collection}}", "pipeline": [{"$collStats": {"storageStats": {"scale": 1024}}}], "cursor": {}}"#,
             ),
-            ActionSpec::query("Buat koleksi", "create", r#"{"create": "{{koleksi}}"}"#).toast(),
             ActionSpec::query(
-                "Compact koleksi",
-                "compact (memblokir koleksi sebentar)",
-                r#"{"compact": "{{koleksi}}"}"#,
+                "Create collection",
+                "create",
+                r#"{"create": "{{collection}}"}"#,
             )
             .toast(),
-            ActionSpec::query("Hapus koleksi", "drop", r#"{"drop": "{{koleksi}}"}"#)
+            ActionSpec::query(
+                "Compact collection",
+                "compact (briefly blocks the collection)",
+                r#"{"compact": "{{collection}}"}"#,
+            )
+            .toast(),
+            ActionSpec::query("Drop collection", "drop", r#"{"drop": "{{collection}}"}"#)
                 .danger()
                 .toast(),
             ActionSpec::query(
-                "Hapus database",
-                "dropDatabase pada database yang dipilih di atas",
+                "Drop database",
+                "dropDatabase on the database selected above",
                 r#"{"dropDatabase": 1}"#,
             )
             .danger()
@@ -312,10 +316,10 @@ impl Driver for Mongo {
             // Filters that match nothing until edited.
             ([_, c], Update) => json!({
                 "update": c,
-                "updates": [{ "q": { "_id": "<ganti>" }, "u": { "$set": {} }, "multi": false }]
+                "updates": [{ "q": { "_id": "<replace>" }, "u": { "$set": {} }, "multi": false }]
             }),
             ([_, c], Delete) => {
-                json!({ "delete": c, "deletes": [{ "q": { "_id": "<ganti>" }, "limit": 1 }] })
+                json!({ "delete": c, "deletes": [{ "q": { "_id": "<replace>" }, "limit": 1 }] })
             }
             ([_, c], Drop) => json!({ "drop": c }),
             ([db, c, name], Create) => {
@@ -324,14 +328,14 @@ impl Driver for Mongo {
                     .await?
                     .into_iter()
                     .find(|i| i.get_str("name").is_ok_and(|n| n == name))
-                    .context("index tidak ditemukan")?;
+                    .context("index not found")?;
                 ix.remove("v");
                 ix.remove("ns");
                 let ix: serde_json::Value = Bson::Document(ix).into_relaxed_extjson();
                 json!({ "createIndexes": c, "indexes": [ix] })
             }
             ([_, c, name], Drop) => json!({ "dropIndexes": c, "index": name }),
-            _ => bail!("script {} tidak tersedia untuk objek ini", kind.label()),
+            _ => bail!("script {} is not available for this object", kind.label()),
         };
         Ok(Preview {
             database: path.first().cloned(),
@@ -351,7 +355,7 @@ impl Driver for Mongo {
                     .command("admin", mongodb::bson::doc! { "buildInfo": 1 })
                     .await?;
                 let mut rows = vec![(
-                    "Versi".to_string(),
+                    "Version".to_string(),
                     info.get_str("version").unwrap_or("?").to_string(),
                 )];
                 if let Ok(status) = self
@@ -415,11 +419,11 @@ impl Driver for Mongo {
                 .collect();
                 let indexes = self.indexes(db, coll).await?;
                 vec![
-                    PropSection::rows("Statistik (KB)", rows),
+                    PropSection::rows("Statistics (KB)", rows),
                     PropSection::table("Index", docs_table(&indexes, self.limit)),
                 ]
             }
-            _ => bail!("tidak ada properti untuk objek ini"),
+            _ => bail!("no properties for this object"),
         })
     }
 
@@ -464,7 +468,7 @@ mod tests {
     }
 
     #[tokio::test]
-    #[ignore = "butuh pod mongodb berjalan"]
+    #[ignore = "needs the mongodb pod running"]
     async fn live_roundtrip() {
         let (cfg, _) = crate::config::load().unwrap();
         let c = cfg

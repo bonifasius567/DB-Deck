@@ -40,7 +40,7 @@ impl QueryPage {
             .build();
         if let Some(label) = ctx.driver.context_label() {
             db_entry.set_placeholder_text(Some(label));
-            db_entry.set_tooltip_text(Some(&format!("{label} tempat perintah dijalankan")));
+            db_entry.set_tooltip_text(Some(&format!("{label} the command runs in")));
             bar.append(&dim_label(label));
             bar.append(&db_entry);
         }
@@ -52,7 +52,7 @@ impl QueryPage {
                     .label("Snippet")
                     .build(),
             )
-            .tooltip_text("Snippet dari config.toml")
+            .tooltip_text("Snippets from config.toml")
             .build();
         snippets.add_css_class("flat");
         bar.append(&snippets);
@@ -66,8 +66,8 @@ impl QueryPage {
         let spinner = gtk::Spinner::new();
         bar.append(&spinner);
         let run_button = gtk::Button::builder()
-            .label("Jalankan")
-            .tooltip_text("Jalankan (Ctrl+Enter / F5)")
+            .label("Run")
+            .tooltip_text("Run (Ctrl+Enter / F5)")
             .build();
         run_button.add_css_class("suggested-action");
         bar.append(&run_button);
@@ -95,11 +95,11 @@ impl QueryPage {
         let bottom = gtk::Box::new(gtk::Orientation::Vertical, 0);
         let rbar = gtk::Box::new(gtk::Orientation::Horizontal, 6);
         rbar.add_css_class("toolbar-row");
-        let status = dim_label("Belum ada hasil");
+        let status = dim_label("No results yet");
         status.set_hexpand(true);
         status.set_ellipsize(gtk::pango::EllipsizeMode::End);
-        let copy = icon_button("edit-copy-symbolic", "Salin hasil (TSV)");
-        let save = icon_button("document-save-symbolic", "Simpan hasil sebagai TSV");
+        let copy = icon_button("edit-copy-symbolic", "Copy results (TSV)");
+        let save = icon_button("document-save-symbolic", "Save results as TSV");
         rbar.append(&status);
         rbar.append(&copy);
         rbar.append(&save);
@@ -172,7 +172,7 @@ impl QueryPage {
         copy.connect_clicked(move |b| {
             if let Some(r) = t.last.borrow().as_ref() {
                 b.clipboard().set_text(&r.to_tsv());
-                t.ctx.toast("Hasil disalin ke clipboard");
+                t.ctx.toast("Results copied to the clipboard");
             }
         });
         let t = this.clone();
@@ -267,7 +267,7 @@ impl QueryPage {
         self.running.set(true);
         self.run_button.set_sensitive(false);
         self.spinner.start();
-        self.status.set_text("Menjalankan…");
+        self.status.set_text("Running…");
         let driver = self.ctx.driver.clone();
         let db = self.current_db();
         let this = self.clone();
@@ -291,7 +291,7 @@ impl QueryPage {
 
     fn show_error(&self, e: &anyhow::Error, elapsed: Duration) {
         self.status
-            .set_text(&format!("Gagal · {}", fmt_elapsed(elapsed)));
+            .set_text(&format!("Failed · {}", fmt_elapsed(elapsed)));
         self.message.set_text(&format!("{e:#}"));
         self.message.add_css_class("error-text");
         self.result_stack.set_visible_child_name("message");
@@ -300,7 +300,7 @@ impl QueryPage {
 
     fn show(&self, r: QueryResult, elapsed: Duration) {
         let cut = if r.truncated {
-            " — dipotong, ubah row_limit di config.toml"
+            " — truncated, change row_limit in config.toml"
         } else {
             ""
         };
@@ -319,7 +319,7 @@ impl QueryPage {
 
     async fn save_tsv(&self) {
         let Some(tsv) = self.last.borrow().as_ref().map(QueryResult::to_tsv) else {
-            self.ctx.toast("Belum ada hasil untuk disimpan");
+            self.ctx.toast("There are no results to save yet");
             return;
         };
         let name = format!(
@@ -329,7 +329,7 @@ impl QueryPage {
         );
         if let Some(path) = super::actions::ask_save_path(&self.ctx, &name).await {
             match std::fs::write(&path, tsv) {
-                Ok(()) => self.ctx.toast(format!("Tersimpan: {}", path.display())),
+                Ok(()) => self.ctx.toast(format!("Saved: {}", path.display())),
                 Err(e) => self.ctx.error(&e.into()),
             }
         }

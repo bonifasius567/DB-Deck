@@ -1,6 +1,6 @@
 /* DB Deck default styles.
  * Override anything here in ~/.config/dbdeck/style.css (loaded after this file),
- * then use "Muat ulang konfigurasi" (Ctrl+R). */
+ * then use "Reload Configuration" (Ctrl+R). */
 
 .status-dot {
   font-size: 11px;
