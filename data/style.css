@@ -39,6 +39,9 @@
   font-family: monospace;
   font-size: 0.95em;
 }
+.data-table label.row-number {
+  opacity: 0.55;
+}
 .data-table label.null {
   opacity: 0.45;
   font-style: italic;

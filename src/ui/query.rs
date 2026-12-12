@@ -481,6 +481,7 @@ pub(super) fn result_grid(r: &QueryResult) -> gtk::ColumnView {
     view.set_show_row_separators(true);
     view.set_show_column_separators(true);
     view.set_reorderable(true);
+    view.append_column(&row_number_column(r.rows.len()));
 
     for (i, title) in r.columns.iter().enumerate() {
         let factory = gtk::SignalListItemFactory::new();
@@ -518,7 +519,46 @@ pub(super) fn result_grid(r: &QueryResult) -> gtk::ColumnView {
         });
         let column = gtk::ColumnViewColumn::new(Some(title), Some(factory));
         column.set_resizable(true);
+        // A fixed width keeps every column at its own size: resizing one never
+        // squeezes the others, and the grid scrolls horizontally instead.
+        column.set_fixed_width(initial_width(title, r.rows.iter().map(|row| row.get(i))));
         view.append_column(&column);
     }
     view
+}
+
+/// The leading "#" column: each row's 1-based position in the result.
+fn row_number_column(rows: usize) -> gtk::ColumnViewColumn {
+    let factory = gtk::SignalListItemFactory::new();
+    factory.connect_setup(|_, item| {
+        let item = item.downcast_ref::<gtk::ListItem>().expect("ListItem");
+        let label = gtk::Label::builder().xalign(1.0).single_line_mode(true).build();
+        label.add_css_class("cell");
+        label.add_css_class("row-number");
+        item.set_child(Some(&label));
+    });
+    factory.connect_bind(|_, item| {
+        let item = item.downcast_ref::<gtk::ListItem>().expect("ListItem");
+        let label = item.child().and_downcast::<gtk::Label>().expect("label");
+        label.set_text(&(item.position() + 1).to_string());
+    });
+    let column = gtk::ColumnViewColumn::new(Some("#"), Some(factory));
+    let digits = rows.max(1).to_string().len() as i32;
+    column.set_fixed_width((digits * 8 + 24).max(40));
+    column.set_resizable(true);
+    column
+}
+
+/// Starting width of a result column, estimated from its header and first rows.
+fn initial_width<'a>(title: &str, values: impl Iterator<Item = Option<&'a String>>) -> i32 {
+    const CHAR_PX: usize = 8;
+    const PADDING_PX: usize = 28;
+    let chars = values
+        .take(200)
+        .flatten()
+        .map(|v| v.chars().take(60).count())
+        .chain(std::iter::once(title.chars().count()))
+        .max()
+        .unwrap_or(0);
+    (chars * CHAR_PX + PADDING_PX).clamp(80, 480) as i32
 }

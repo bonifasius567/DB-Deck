@@ -10,6 +10,9 @@
 //! `DBDECK_FILTER=<text>`  type into the tree's filter box once the path is revealed
 //! `DBDECK_ACTION=<name[:string]>`  activate a window action, e.g. `add-connection`
 //!   or `remove-connection:redis` (shows the confirmation)
+//! `DBDECK_RESIZE=<column>:<px>`  set the width of a result grid column, as dragging
+//!   its header border does (applied 1.5 s before the screenshot)
+//! `DBDECK_SCROLL_X=end`  scroll the result grid to its right edge before the screenshot
 //! `DBDECK_SCREENSHOT=<file.png>`  save a PNG of the window after `DBDECK_SHOT_DELAY` ms
 //!   (default 4000), then quit
 
@@ -98,9 +101,17 @@ pub fn autopilot(win: &Rc<Window>) {
     }
     if let Some(path) = env("DBDECK_SCREENSHOT") {
         let delay = env("DBDECK_SHOT_DELAY")
-            .and_then(|d| d.parse().ok())
+            .and_then(|d| d.parse::<u64>().ok())
             .unwrap_or(4000);
         let window = win.window.clone();
+        let (resize, scroll_x) = (env("DBDECK_RESIZE"), env("DBDECK_SCROLL_X"));
+        if resize.is_some() || scroll_x.is_some() {
+            let window = window.clone();
+            let at = delay.saturating_sub(1500);
+            glib::timeout_add_local_once(Duration::from_millis(at), move || {
+                adjust_grid(&window, resize.as_deref(), scroll_x.is_some())
+            });
+        }
         glib::timeout_add_local_once(Duration::from_millis(delay), move || {
             if let Err(e) = screenshot(&window, &path) {
                 eprintln!("dbdeck: screenshot failed: {e}");
@@ -111,6 +122,46 @@ pub fn autopilot(win: &Rc<Window>) {
                 None => window.close(),
             }
         });
+    }
+}
+
+/// Resize a column of the first visible result grid and/or scroll it to the right.
+fn adjust_grid(window: &adw::ApplicationWindow, resize: Option<&str>, scroll_end: bool) {
+    let mut stack = vec![window.clone().upcast::<gtk::Widget>()];
+    let mut grid = None;
+    while let Some(widget) = stack.pop() {
+        if widget.is_mapped() {
+            if let Some(view) = widget.downcast_ref::<gtk::ColumnView>() {
+                grid = Some(view.clone());
+                break;
+            }
+        }
+        let mut child = widget.first_child();
+        while let Some(c) = child {
+            stack.push(c.clone());
+            child = c.next_sibling();
+        }
+    }
+    let Some(view) = grid else {
+        eprintln!("dbdeck: no result grid to adjust");
+        return;
+    };
+    if let Some((col, px)) = resize.and_then(|r| r.split_once(':')) {
+        let column = col
+            .parse::<u32>()
+            .ok()
+            .and_then(|i| view.columns().item(i))
+            .and_downcast::<gtk::ColumnViewColumn>();
+        match (column, px.parse::<i32>()) {
+            (Some(c), Ok(px)) => c.set_fixed_width(px),
+            _ => eprintln!("dbdeck: bad DBDECK_RESIZE {col}:{px}"),
+        }
+    }
+    if scroll_end {
+        if let Some(scroll) = view.ancestor(gtk::ScrolledWindow::static_type()) {
+            let adj = scroll.downcast::<gtk::ScrolledWindow>().unwrap().hadjustment();
+            glib::idle_add_local_once(move || adj.set_value(adj.upper() - adj.page_size()));
+        }
     }
 }
 
