@@ -7,6 +7,7 @@ use redis::aio::MultiplexedConnection;
 use tokio::sync::Mutex;
 
 use super::{Driver, pick_db, with_timeout};
+use crate::completion::{Candidate, Kind, Syntax};
 use crate::config::Connection;
 use crate::model::{ActionSpec, Node, NodeKind, Preview, PropSection, QueryResult, ScriptKind};
 
@@ -69,6 +70,30 @@ impl Redis {
         let s = s.strip_prefix("db").unwrap_or(s);
         s.parse()
             .with_context(|| format!("a Redis database must be a number (0, 1, ...), not '{s}'"))
+    }
+
+    /// Up to [`SCAN_MAX`] key names of a database, unsorted.
+    async fn scan_keys(&self, idx: u32) -> Result<Vec<String>> {
+        let mut keys: Vec<String> = Vec::new();
+        let mut cursor = "0".to_string();
+        loop {
+            let reply = self
+                .cmd(
+                    idx,
+                    &["SCAN".into(), cursor.clone(), "COUNT".into(), "500".into()],
+                )
+                .await?;
+            let Value::Array(parts) = reply else { break };
+            let [next, Value::Array(batch)] = parts.as_slice() else {
+                break;
+            };
+            keys.extend(batch.iter().map(text));
+            cursor = text(next);
+            if cursor == "0" || keys.len() >= SCAN_MAX {
+                break;
+            }
+        }
+        Ok(keys)
     }
 
     async fn cmd(&self, db: u32, args: &[String]) -> Result<Value> {
@@ -300,25 +325,7 @@ impl Driver for Redis {
             }
             [db] => {
                 let idx = self.db_index(Some(db))?;
-                let mut keys: Vec<String> = Vec::new();
-                let mut cursor = "0".to_string();
-                loop {
-                    let reply = self
-                        .cmd(
-                            idx,
-                            &["SCAN".into(), cursor.clone(), "COUNT".into(), "500".into()],
-                        )
-                        .await?;
-                    let Value::Array(parts) = reply else { break };
-                    let [next, Value::Array(batch)] = parts.as_slice() else {
-                        break;
-                    };
-                    keys.extend(batch.iter().map(text));
-                    cursor = text(next);
-                    if cursor == "0" || keys.len() >= SCAN_MAX {
-                        break;
-                    }
-                }
+                let mut keys = self.scan_keys(idx).await?;
                 keys.sort();
                 keys.truncate(SCAN_MAX);
                 // Key types in one pipeline round-trip.
@@ -458,6 +465,20 @@ impl Driver for Redis {
         })
     }
 
+    fn syntax(&self) -> Syntax {
+        Syntax::Redis
+    }
+
+    async fn completions(&self, database: Option<&str>) -> Result<Vec<Candidate>> {
+        let idx = self.db_index(database)?;
+        Ok(self
+            .scan_keys(idx)
+            .await?
+            .into_iter()
+            .map(|k| Candidate::new(k, Kind::Key))
+            .collect())
+    }
+
     async fn execute(&self, database: Option<&str>, input: &str) -> Result<QueryResult> {
         let db = self.db_index(database)?;
         let lines: Vec<&str> = input
@@ -554,6 +575,12 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(r.rows[0][0], "hello");
+        let words = d.completions(Some("15")).await.unwrap();
+        assert!(
+            words
+                .iter()
+                .any(|c| c.word == "dbdeck:test" && c.kind == Kind::Key)
+        );
         let key = ["db15".to_string(), "dbdeck:test".to_string()];
         let props = d.properties(&key).await.unwrap();
         assert!(

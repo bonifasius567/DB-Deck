@@ -4,6 +4,7 @@ pub mod actions;
 pub mod conn_dialog;
 #[cfg(debug_assertions)]
 pub mod debug;
+pub mod editor;
 pub mod explorer;
 pub mod logs;
 pub mod maintenance;

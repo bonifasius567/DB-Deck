@@ -8,6 +8,7 @@ use mongodb::options::{ClientOptions, Credential, ServerAddress};
 use tokio::sync::Mutex;
 
 use super::{Driver, pick_db, with_timeout};
+use crate::completion::{Candidate, Kind, Syntax};
 use crate::config::Connection;
 use crate::model::{ActionSpec, Node, NodeKind, Preview, PropSection, QueryResult, ScriptKind};
 
@@ -427,6 +428,23 @@ impl Driver for Mongo {
         })
     }
 
+    fn syntax(&self) -> Syntax {
+        Syntax::Mongo
+    }
+
+    async fn completions(&self, database: Option<&str>) -> Result<Vec<Candidate>> {
+        let db = pick_db(database, &self.default_db).to_string();
+        let client = self.client().await?;
+        let names = with_timeout("MongoDB", async {
+            Ok(client.database(&db).list_collection_names().await?)
+        })
+        .await?;
+        Ok(names
+            .into_iter()
+            .map(|n| Candidate::new(n, Kind::Collection))
+            .collect())
+    }
+
     async fn execute(&self, database: Option<&str>, text: &str) -> Result<QueryResult> {
         let db = pick_db(database, &self.default_db).to_string();
         let cmd = parse_command(text)?;
@@ -494,6 +512,12 @@ mod tests {
             .unwrap();
         let colls = d.browse(std::slice::from_ref(&db)).await.unwrap();
         assert_eq!(colls[0].kind, NodeKind::Collection);
+        let words = d.completions(Some(&db)).await.unwrap();
+        assert!(
+            words
+                .iter()
+                .any(|c| c.word == "books" && c.kind == Kind::Collection)
+        );
         let idx = d.browse(&colls[0].path).await.unwrap();
         assert!(
             idx.iter()

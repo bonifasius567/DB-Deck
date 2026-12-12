@@ -4,6 +4,8 @@
 //! `DBDECK_EXPAND=<a/b/c>`  expand down to the node with path keys a, b, c and select it
 //! `DBDECK_TAB=<query|properties|maintenance|logs>`  open a tab for the selected node
 //! `DBDECK_QUERY=<text>`  open a Query tab for the connection and run text
+//! `DBDECK_COMPLETE=<text>`  open a Query tab with text (not run) and show the
+//!   suggestion popup at `‸` in the text (or at its end)
 //! `DBDECK_FILTER=<text>`  type into the tree's filter box once the path is revealed
 //! `DBDECK_ACTION=<name[:string]>`  activate a window action, e.g. `add-connection`
 //!   or `remove-connection:redis` (shows the confirmation)
@@ -26,6 +28,7 @@ pub fn autopilot(win: &Rc<Window>) {
             .map(|p| p.split('/').map(str::to_owned).collect())
             .unwrap_or_default();
         let (tab, query, filter) = (env("DBDECK_TAB"), env("DBDECK_QUERY"), env("DBDECK_FILTER"));
+        let complete = env("DBDECK_COMPLETE");
         let w = win.clone();
         let tries = Cell::new(0);
         // Wait for each level to load, then act on the selected node.
@@ -51,6 +54,16 @@ pub fn autopilot(win: &Rc<Window>) {
                 if let Some(q) = &query {
                     let db = ti.ctx.driver.context_of(&ti.node.path);
                     w.tabs.open_query(&ti.ctx, db, q, true, None);
+                }
+                if let Some(text) = &complete {
+                    let db = ti.ctx.driver.context_of(&ti.node.path);
+                    let offset = text.split('‸').next().unwrap_or_default().chars().count();
+                    let text = text.replace('‸', "");
+                    let page = w.tabs.open_query(&ti.ctx, db, &text, false, None);
+                    // Give the schema objects time to load first.
+                    glib::timeout_add_local_once(Duration::from_millis(1500), move || {
+                        page.show_completion_at(offset as i32)
+                    });
                 }
             }
             glib::ControlFlow::Break
@@ -93,6 +106,40 @@ fn screenshot(window: &adw::ApplicationWindow, path: &str) -> anyhow::Result<()>
     let paintable = gtk::WidgetPaintable::new(Some(window));
     let snapshot = gtk::Snapshot::new();
     paintable.snapshot(&snapshot, w, h);
+    // Popovers are separate surfaces: draw open ones under what they point at.
+    let mut stack = vec![window.clone().upcast::<gtk::Widget>()];
+    while let Some(widget) = stack.pop() {
+        let mut child = widget.first_child();
+        while let Some(c) = child {
+            stack.push(c.clone());
+            child = c.next_sibling();
+        }
+        let Some(popover) = widget.downcast_ref::<gtk::Popover>() else {
+            continue;
+        };
+        if !popover.is_mapped() {
+            continue;
+        }
+        let Some(parent) = popover.parent() else {
+            continue;
+        };
+        let rect = match popover.pointing_to() {
+            (true, r) => r,
+            _ => gtk::gdk::Rectangle::new(0, 0, parent.width(), parent.height()),
+        };
+        let anchor = gtk::graphene::Point::new(rect.x() as f32, (rect.y() + rect.height()) as f32);
+        let Some(at) = parent.compute_point(window, &anchor) else {
+            continue;
+        };
+        snapshot.save();
+        snapshot.translate(&at);
+        gtk::WidgetPaintable::new(Some(popover)).snapshot(
+            &snapshot,
+            popover.width() as f64,
+            popover.height() as f64,
+        );
+        snapshot.restore();
+    }
     let node = snapshot
         .to_node()
         .ok_or_else(|| anyhow::anyhow!("empty snapshot"))?;

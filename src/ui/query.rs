@@ -7,6 +7,7 @@ use std::time::{Duration, Instant};
 use adw::prelude::*;
 use gtk::{gdk, gio, glib};
 
+use super::editor::Editor;
 use super::{Ctx, dim_label, icon_button};
 use crate::model::QueryResult;
 use crate::runtime;
@@ -14,8 +15,7 @@ use crate::runtime;
 pub struct QueryPage {
     pub widget: gtk::Paned,
     ctx: Rc<Ctx>,
-    buffer: gtk::TextBuffer,
-    editor: gtk::TextView,
+    code: Editor,
     db_entry: gtk::Entry,
     run_button: gtk::Button,
     spinner: gtk::Spinner,
@@ -25,6 +25,8 @@ pub struct QueryPage {
     message: gtk::Label,
     last: RefCell<Option<QueryResult>>,
     running: std::cell::Cell<bool>,
+    /// Bumped for every suggestion reload, so a slow older one cannot win.
+    completion_gen: std::cell::Cell<u64>,
 }
 
 impl QueryPage {
@@ -73,17 +75,8 @@ impl QueryPage {
         bar.append(&run_button);
         top.append(&bar);
 
-        let editor = gtk::TextView::builder()
-            .monospace(true)
-            .wrap_mode(gtk::WrapMode::WordChar)
-            .top_margin(10)
-            .bottom_margin(10)
-            .left_margin(12)
-            .right_margin(12)
-            .accepts_tab(false)
-            .build();
-        editor.add_css_class("query-editor");
-        let buffer = editor.buffer();
+        let code = Editor::new(ctx.driver.syntax());
+        let editor = code.view.clone();
         top.append(
             &gtk::ScrolledWindow::builder()
                 .child(&editor)
@@ -135,8 +128,7 @@ impl QueryPage {
         let this = Rc::new(Self {
             widget,
             ctx,
-            buffer,
-            editor: editor.clone(),
+            code,
             db_entry,
             run_button,
             spinner,
@@ -146,6 +138,7 @@ impl QueryPage {
             message,
             last: RefCell::new(None),
             running: std::cell::Cell::new(false),
+            completion_gen: std::cell::Cell::new(0),
         });
 
         this.build_snippets(&snippets);
@@ -154,6 +147,22 @@ impl QueryPage {
         this.run_button.connect_clicked(move |_| t.run());
         let t = this.clone();
         this.db_entry.connect_activate(move |_| t.run());
+        // Reload suggestions for the new database once typing pauses.
+        let weak = Rc::downgrade(&this);
+        this.db_entry.connect_changed(move |_| {
+            let Some(t) = weak.upgrade() else { return };
+            let generation = t.completion_gen.get() + 1;
+            t.completion_gen.set(generation);
+            let weak = Rc::downgrade(&t);
+            glib::timeout_add_local_once(Duration::from_millis(600), move || {
+                if let Some(t) = weak.upgrade()
+                    && t.completion_gen.get() == generation
+                {
+                    t.load_completions();
+                }
+            });
+        });
+        this.load_completions();
 
         let keys = gtk::EventControllerKey::new();
         let t = this.clone();
@@ -210,7 +219,7 @@ impl QueryPage {
         }
         let popover = gtk::Popover::builder().child(&list).build();
         button.set_popover(Some(&popover));
-        let buffer = self.buffer.clone();
+        let buffer = self.code.buffer.clone();
         list.connect_row_activated(move |_, row| {
             if let Some(s) = snippets.get(row.index() as usize) {
                 buffer.set_text(&s.text);
@@ -220,8 +229,32 @@ impl QueryPage {
     }
 
     pub fn text(&self) -> String {
-        let (start, end) = self.buffer.bounds();
-        self.buffer.text(&start, &end, false).to_string()
+        let (start, end) = self.code.buffer.bounds();
+        self.code.buffer.text(&start, &end, false).to_string()
+    }
+
+    /// Fetch the schema objects to suggest (tables, columns, keys, ...) for
+    /// the current context. Failures are ignored: keywords still work.
+    fn load_completions(self: &Rc<Self>) {
+        if self.ctx.driver.syntax() == crate::completion::Syntax::Plain {
+            return;
+        }
+        let generation = self.completion_gen.get() + 1;
+        self.completion_gen.set(generation);
+        let driver = self.ctx.driver.clone();
+        let db = self.current_db();
+        let weak = Rc::downgrade(self);
+        runtime::spawn(
+            async move { driver.completions(db.as_deref()).await },
+            move |result| {
+                if let Some(t) = weak.upgrade()
+                    && t.completion_gen.get() == generation
+                    && let Ok(objects) = result
+                {
+                    t.code.set_objects(objects);
+                }
+            },
+        );
     }
 
     /// Context field (database / db index), `None` if empty.
@@ -235,12 +268,25 @@ impl QueryPage {
         if let Some(db) = database {
             self.db_entry.set_text(&db);
         }
-        self.buffer.set_text(text);
-        self.buffer.place_cursor(&self.buffer.start_iter());
+        self.code.buffer.set_text(text);
+        self.code
+            .buffer
+            .place_cursor(&self.code.buffer.start_iter());
+    }
+
+    /// Debug helper: put the cursor at character `offset` and open the suggestion popup.
+    #[cfg(debug_assertions)]
+    pub fn show_completion_at(&self, offset: i32) {
+        use sourceview5::prelude::*;
+        self.code
+            .buffer
+            .place_cursor(&self.code.buffer.iter_at_offset(offset));
+        self.code.view.grab_focus();
+        self.code.view.completion().show();
     }
 
     pub fn focus_editor(&self) {
-        self.editor.grab_focus();
+        self.code.view.grab_focus();
     }
 
     /// Put `text` in the editor (and optionally switch database), then run it.
@@ -248,7 +294,7 @@ impl QueryPage {
         if let Some(db) = database {
             self.db_entry.set_text(&db);
         }
-        self.buffer.set_text(text);
+        self.code.buffer.set_text(text);
         self.run();
     }
 
@@ -257,8 +303,8 @@ impl QueryPage {
         if self.running.get() {
             return;
         }
-        let text = match self.buffer.selection_bounds() {
-            Some((a, b)) => self.buffer.text(&a, &b, false).to_string(),
+        let text = match self.code.buffer.selection_bounds() {
+            Some((a, b)) => self.code.buffer.text(&a, &b, false).to_string(),
             None => self.text(),
         };
         if text.trim().is_empty() {
@@ -268,6 +314,7 @@ impl QueryPage {
         self.run_button.set_sensitive(false);
         self.spinner.start();
         self.status.set_text("Running…");
+        let changes_schema = changes_schema(self.ctx.driver.syntax(), &text);
         let driver = self.ctx.driver.clone();
         let db = self.current_db();
         let this = self.clone();
@@ -282,7 +329,12 @@ impl QueryPage {
                 this.run_button.set_sensitive(true);
                 this.spinner.stop();
                 match result {
-                    Ok(r) => this.show(r, elapsed),
+                    Ok(r) => {
+                        this.show(r, elapsed);
+                        if changes_schema {
+                            this.load_completions();
+                        }
+                    }
                     Err(e) => this.show_error(&e, elapsed),
                 }
             },
@@ -334,6 +386,22 @@ impl QueryPage {
             }
         }
     }
+}
+
+/// Whether running `text` may add or remove objects worth suggesting.
+fn changes_schema(syntax: crate::completion::Syntax, text: &str) -> bool {
+    use crate::completion::Syntax;
+    let words: &[&str] = match syntax {
+        Syntax::Redis => &[
+            "set", "mset", "hset", "lpush", "rpush", "sadd", "zadd", "xadd", "del", "rename",
+            "flushdb", "flushall", "expire",
+        ],
+        Syntax::Mongo => &["create", "drop", "insert", "renameCollection"],
+        Syntax::Kafka => &["create-topic", "delete-topic"],
+        _ => &["create", "alter", "drop", "rename"],
+    };
+    text.split(|c: char| !c.is_alphanumeric() && c != '-')
+        .any(|w| words.iter().any(|k| w.eq_ignore_ascii_case(k)))
 }
 
 fn fmt_elapsed(d: Duration) -> String {

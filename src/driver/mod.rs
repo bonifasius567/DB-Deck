@@ -10,6 +10,7 @@ use std::sync::Arc;
 use anyhow::{Result, bail};
 use async_trait::async_trait;
 
+use crate::completion::{Candidate, Syntax};
 use crate::config::{Connection, UiConfig};
 use crate::model::{ActionSpec, Node, Preview, PropSection, QueryResult, ScriptKind};
 
@@ -72,6 +73,17 @@ pub trait Driver: Send + Sync {
             )]),
             _ => bail!("this object has no properties"),
         }
+    }
+
+    /// Language of the Query tab, for highlighting and suggestions.
+    fn syntax(&self) -> Syntax {
+        Syntax::Plain
+    }
+
+    /// Schema objects the Query tab suggests while typing, for the context
+    /// `database`: tables and columns, collections, keys, topics, ...
+    async fn completions(&self, _database: Option<&str>) -> Result<Vec<Candidate>> {
+        Ok(Vec::new())
     }
 
     /// Run text typed in the Query tab. `database` is the context field (may be empty).

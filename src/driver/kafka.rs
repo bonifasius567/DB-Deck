@@ -9,6 +9,7 @@ use rskafka::record::Record;
 use tokio::sync::Mutex;
 
 use super::{Driver, with_timeout};
+use crate::completion::{Candidate, Kind, Syntax};
 use crate::config::Connection;
 use crate::model::{ActionSpec, Node, NodeKind, Preview, PropSection, QueryResult, ScriptKind};
 
@@ -356,6 +357,21 @@ impl Driver for Kafka {
         })
     }
 
+    fn syntax(&self) -> Syntax {
+        Syntax::Kafka
+    }
+
+    async fn completions(&self, _database: Option<&str>) -> Result<Vec<Candidate>> {
+        Ok(self
+            .topics()
+            .await?
+            .into_iter()
+            .map(|(t, parts)| {
+                Candidate::new(t, Kind::Topic).detail(format!("{} partitions", parts.len()))
+            })
+            .collect())
+    }
+
     async fn execute(&self, _database: Option<&str>, text: &str) -> Result<QueryResult> {
         let args = shell_words::split(text.trim()).context("unbalanced quotes")?;
         let Some((cmd, args)) = args.split_first() else {
@@ -480,6 +496,12 @@ mod tests {
         d.execute(None, &format!("produce {topic} 'hello world' k1"))
             .await
             .unwrap();
+        let words = d.completions(None).await.unwrap();
+        assert!(
+            words
+                .iter()
+                .any(|c| c.word == topic && c.kind == Kind::Topic)
+        );
         let r = d
             .execute(None, &format!("consume {topic} 5"))
             .await

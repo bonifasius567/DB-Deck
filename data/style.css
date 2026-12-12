@@ -27,6 +27,14 @@
 .query-editor {
   font-size: 1.02em;
 }
+/* Query editor suggestions: keep the detail (type, schema, arguments) apart from the word. */
+.completion cell.after {
+  margin-left: 12px;
+  opacity: 0.65;
+}
+.completion cell.icon {
+  margin-right: 4px;
+}
 .data-table label.cell {
   font-family: monospace;
   font-size: 0.95em;

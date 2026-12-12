@@ -1,6 +1,7 @@
 //! DB Deck — a libadwaita app to connect to and maintain the local databases
 //! created by setup.sh (PostgreSQL, SQL Server, MongoDB, Redis, Kafka in Podman pods).
 
+mod completion;
 mod config;
 mod driver;
 mod model;

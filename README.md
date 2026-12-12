@@ -35,12 +35,24 @@ shows the pod status (checked every `poll_seconds`).
 
 | Tab | Contents |
 |---|---|
-| **Query** | Editor + result grid. SQL for Postgres/SQL Server (`GO` separates batches), `runCommand` JSON for MongoDB, Redis commands (one per line), Kafka commands (`topics`, `describe`, `consume`, `produce`, `create-topic`, `delete-topic`). Ctrl+Enter or F5 runs the selected text, or the whole editor when nothing is selected. Results can be copied or saved as TSV. Open as many Query tabs as you like. |
+| **Query** | Editor with syntax highlighting and suggestions (see below) + result grid. SQL for Postgres/SQL Server (`GO` separates batches), `runCommand` JSON for MongoDB, Redis commands (one per line), Kafka commands (`topics`, `describe`, `consume`, `produce`, `create-topic`, `delete-topic`). Ctrl+Enter or F5 runs the selected text, or the whole editor when nothing is selected. Results can be copied or saved as TSV. Open as many Query tabs as you like. |
 | **Properties** | Server, database, table/view, collection, key, or topic. For tables: estimated rows, sizes, owner, last VACUUM/ANALYZE, columns, indexes, constraints, and the foreign keys that reference it. |
 | **Maintenance** | Server version, pod start/stop/restart, the database that actions run against, the driver's built-in actions (VACUUM, backup, FLUSHDB, create/delete topic, ...) and custom actions from the config. Dangerous actions ask for confirmation. |
 | **Log** | `podman logs --tail N <container>`, with a follow mode. |
 
 A banner appears on the tabs of a connection whose pod is stopped.
+
+### Query editor
+
+The editor is a GtkSourceView with line numbers, bracket matching, and auto-indent. Its colors follow the light/dark style.
+
+- **Highlighting**: SQL for PostgreSQL, T-SQL for SQL Server (`TOP`, `GO`, `[names]`, `@variables`), JSON for MongoDB, and the Redis and Kafka command languages.
+- **Suggestions** appear while you type, or on **Ctrl+Space**. Enter or Tab inserts the selected one.
+  - SQL: keywords, functions, schemas, tables, views, and the columns of the tables named in the statement. After `FROM` / `JOIN` / `INTO` / `UPDATE`, tables come first. `alias.` and `table.` list that table's columns, and `schema.` lists its tables. System views such as `sys.dm_exec_sessions` and `pg_stat_activity` are included. Names that need quoting are inserted as `"Name"` or `[Name]`.
+  - MongoDB: commands, options, `$` operators, and collection names.
+  - Redis: commands with their arguments on the first word of a line, then key names (up to 1000 from `SCAN`).
+  - Kafka: commands, then topic names.
+- Object names are loaded when the tab opens, when the database field changes, and after a statement that creates, alters, or drops something.
 
 ### Keyboard shortcuts
 
@@ -48,6 +60,7 @@ A banner appears on the tabs of a connection whose pod is stopped.
 |---|---|
 | Ctrl+N / Ctrl+T | New query for the connection/database selected in the tree |
 | Ctrl+Enter / F5 | Run query |
+| Ctrl+Space | Show suggestions in the query editor |
 | Ctrl+W | Close tab |
 | Ctrl+Tab, Ctrl+PgUp/PgDn | Switch tabs |
 | Ctrl+R | Reload config.toml and style.css |
@@ -62,7 +75,8 @@ cargo install --path . --root ~/.local
 install -Dm644 packaging/dev.local.DbDeck.desktop ~/.local/share/applications/dev.local.DbDeck.desktop
 ```
 
-Requires: Rust 1.88+, gtk4 ≥ 4.12, libadwaita ≥ 1.6 (development headers), podman.
+Requires: Rust 1.88+, gtk4 ≥ 4.12, libadwaita ≥ 1.6, GtkSourceView ≥ 5.4 (development headers), podman.
+On Fedora: `sudo dnf install gtk4-devel libadwaita-devel gtksourceview5-devel`.
 
 ## Customization
 
@@ -114,7 +128,8 @@ Loaded after [data/style.css](data/style.css), so every class there can be overr
 
 1. Create `src/driver/<name>.rs` with a struct that implements the `Driver` trait
    ([src/driver/mod.rs](src/driver/mod.rs)): `ping`, `browse`, `execute`, plus the optional `preview`,
-   `scripts`/`script` (the *Script As* menu), `properties`, `builtin_actions`, `query_hint`,
+   `scripts`/`script` (the *Script As* menu), `properties`, `syntax`/`completions` (query editor
+   highlighting and suggestions), `builtin_actions`, `query_hint`,
    `context_label`, `context_of`, and `disconnect`. `Node::folder` creates a folder (its key starts with `@`), and
    `NodeKind` decides the icon and the right-click menu.
 2. Add `mod <name>;` and one line in `driver::create()`.
@@ -131,6 +146,7 @@ src/
   main.rs          adw::Application
   config.rs        config.toml parsing, ${VAR} interpolation, add/edit/remove connection
   model.rs         Node, NodeKind, ScriptKind, PropSection, QueryResult, ActionSpec
+  completion.rs    query-editor suggestions: keyword lists, alias resolution, ranking
   runtime.rs       tokio runtime + bridge to the GTK main loop
   podman.rs        pod status/start/stop, logs, exec
   driver/          one file per database
@@ -139,6 +155,7 @@ src/
     explorer.rs    object tree: lazy loading, filter, right-click menu
     tabs.rs        document tabs + pod banner
     conn_dialog.rs Add / Edit Connection form
+    editor.rs      query editor: GtkSourceView, highlighting, completion provider
     query.rs  properties.rs  maintenance.rs  logs.rs  actions.rs
 ```
 
@@ -158,6 +175,7 @@ with `dbdeck_test_<pid>`.
 Debug builds also have helpers for checking the UI without clicking:
 `DBDECK_OPEN=postgres DBDECK_EXPAND=postgres/public DBDECK_TAB=properties DBDECK_SCREENSHOT=/tmp/x.png cargo run`.
 Other variables: `DBDECK_QUERY=<text>`, `DBDECK_TAB=query|properties|maintenance|logs`,
-`DBDECK_FILTER=<text>`, `DBDECK_ACTION=<action>[:<arg>]` (e.g. `edit-connection:postgres`), and
+`DBDECK_FILTER=<text>`, `DBDECK_ACTION=<action>[:<arg>]` (e.g. `edit-connection:postgres`),
+`DBDECK_COMPLETE=<text>` (opens a Query tab and shows the suggestions at `‸` in the text), and
 `DBDECK_SHOT_DELAY=<ms>`. `DBDECK_EXPAND` paths use node keys (folders start with `@`, e.g.
 `app/public/@tables/users`).

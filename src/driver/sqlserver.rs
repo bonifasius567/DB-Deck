@@ -6,6 +6,7 @@ use tokio::sync::Mutex;
 use tokio_util::compat::{Compat, TokioAsyncWriteCompatExt};
 
 use super::{Dialect, DmlColumn, Driver, dml, pick_db, with_timeout};
+use crate::completion::{Candidate, Kind, Syntax};
 use crate::config::Connection;
 use crate::model::{
     ActionSpec, Node, NodeKind, Preview, PropSection, QueryResult, ScriptKind, join_key, pairs,
@@ -1195,6 +1196,64 @@ impl Driver for SqlServer {
         })
     }
 
+    fn syntax(&self) -> Syntax {
+        Syntax::TSql
+    }
+
+    async fn completions(&self, database: Option<&str>) -> Result<Vec<Candidate>> {
+        let db = pick_db(database, &self.default_db);
+        let rels = self
+            .strings(&in_db(
+                db,
+                "SELECT s.name, o.name, RTRIM(o.type), ISNULL(c.name, ''), \
+                   ISNULL(TYPE_NAME(c.user_type_id), '') \
+                 FROM sys.objects o JOIN sys.schemas s ON s.schema_id = o.schema_id \
+                 LEFT JOIN sys.columns c ON c.object_id = o.object_id \
+                 WHERE o.type IN ('U', 'V') AND o.is_ms_shipped = 0 \
+                 ORDER BY s.name, o.name, c.column_id",
+            ))
+            .await?;
+        let routines = self
+            .strings(&in_db(
+                db,
+                "SELECT s.name, o.name FROM sys.objects o JOIN sys.schemas s ON s.schema_id = o.schema_id \
+                 WHERE o.type IN ('P', 'FN', 'IF', 'TF') AND o.is_ms_shipped = 0",
+            ))
+            .await?;
+        let dbs = self.strings("SELECT name FROM sys.databases").await?;
+        let mut out = Vec::new();
+        let mut schemas = std::collections::BTreeSet::new();
+        let mut last: Option<(String, String)> = None;
+        for r in rels {
+            let [schema, name, kind, col, ty] = <[String; 5]>::try_from(r).unwrap_or_default();
+            if last.as_ref() != Some(&(schema.clone(), name.clone())) {
+                let k = if kind == "V" { Kind::View } else { Kind::Table };
+                out.push(Candidate::new(&name, k).parent(&schema).detail(&schema));
+                schemas.insert(schema.clone());
+                last = Some((schema, name.clone()));
+            }
+            if !col.is_empty() {
+                out.push(Candidate::new(col, Kind::Column).parent(&name).detail(ty));
+            }
+        }
+        for r in routines {
+            let [schema, name] = <[String; 2]>::try_from(r).unwrap_or_default();
+            out.push(
+                Candidate::new(name, Kind::Function)
+                    .parent(&schema)
+                    .detail(&schema),
+            );
+            schemas.insert(schema);
+        }
+        out.extend(schemas.into_iter().map(|s| Candidate::new(s, Kind::Schema)));
+        out.extend(
+            dbs.into_iter()
+                .filter_map(|r| r.into_iter().next())
+                .map(|d| Candidate::new(d, Kind::Database)),
+        );
+        Ok(out)
+    }
+
     async fn execute(&self, database: Option<&str>, text: &str) -> Result<QueryResult> {
         let db = pick_db(database, &self.default_db);
         // `USE` in its own batch: CREATE VIEW/PROCEDURE/... must start a batch.
@@ -1299,6 +1358,15 @@ mod tests {
         }
         ensure!(!d.properties(&[]).await?.is_empty());
         ensure!(!d.properties(std::slice::from_ref(&db)).await?.is_empty());
+        let words = d.completions(Some(&db)).await?;
+        let has = |w: &str, k: Kind, p: Option<&str>| {
+            words
+                .iter()
+                .any(|c| c.word == w && c.kind == k && c.parent.as_deref() == p)
+        };
+        ensure!(has("book", Kind::Table, Some("dbo")) && has("book_v", Kind::View, Some("dbo")));
+        ensure!(has("title_len", Kind::Column, Some("book")));
+        ensure!(has("add_book", Kind::Function, Some("dbo")) && has(&db, Kind::Database, None));
         let folders = d.browse(std::slice::from_ref(&db)).await?;
         let counts: Vec<&str> = folders.iter().map(|f| f.detail.as_str()).collect();
         ensure!(counts == ["2", "1", "1", "1"], "{folders:?}");

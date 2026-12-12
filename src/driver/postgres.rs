@@ -8,6 +8,7 @@ use tokio::sync::Mutex;
 use tokio_postgres::{Client, NoTls, SimpleQueryMessage};
 
 use super::{Dialect, DmlColumn, Driver, dml, pick_db, with_timeout};
+use crate::completion::{Candidate, Kind, Syntax};
 use crate::config::Connection;
 use crate::model::{
     ActionSpec, Node, NodeKind, Preview, PropSection, QueryResult, ScriptKind, pairs,
@@ -967,6 +968,70 @@ impl Driver for Postgres {
         })
     }
 
+    fn syntax(&self) -> Syntax {
+        Syntax::Postgres
+    }
+
+    async fn completions(&self, database: Option<&str>) -> Result<Vec<Candidate>> {
+        let db = pick_db(database, &self.default_db).to_string();
+        let user_schema = "n.nspname NOT IN ('pg_catalog', 'information_schema') \
+                           AND n.nspname NOT LIKE 'pg\\_toast%' AND n.nspname NOT LIKE 'pg\\_temp%'";
+        let rels = self
+            .strings(
+                &db,
+                &format!(
+                    "SELECT n.nspname::text, c.relname::text, c.relkind::text, \
+                       coalesce(a.attname::text, ''), coalesce(format_type(a.atttypid, a.atttypmod), '') \
+                     FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace \
+                     LEFT JOIN pg_attribute a ON a.attrelid = c.oid AND a.attnum > 0 AND NOT a.attisdropped \
+                     WHERE c.relkind IN ('r','p','v','m','f') AND {user_schema} \
+                     ORDER BY 1, 2, a.attnum LIMIT 50000"
+                ),
+                &[],
+            )
+            .await?;
+        let funcs = self
+            .strings(
+                &db,
+                &format!(
+                    "SELECT DISTINCT n.nspname::text, p.proname::text FROM pg_proc p \
+                     JOIN pg_namespace n ON n.oid = p.pronamespace WHERE {user_schema} LIMIT 5000"
+                ),
+                &[],
+            )
+            .await?;
+        let mut out = Vec::new();
+        let mut schemas = std::collections::BTreeSet::new();
+        let mut last: Option<(String, String)> = None;
+        for r in rels {
+            let [schema, rel, kind, col, ty] = <[String; 5]>::try_from(r).unwrap_or_default();
+            if last.as_ref() != Some(&(schema.clone(), rel.clone())) {
+                let k = if matches!(kind.as_str(), "v" | "m") {
+                    Kind::View
+                } else {
+                    Kind::Table
+                };
+                out.push(Candidate::new(&rel, k).parent(&schema).detail(&schema));
+                schemas.insert(schema.clone());
+                last = Some((schema, rel.clone()));
+            }
+            if !col.is_empty() {
+                out.push(Candidate::new(col, Kind::Column).parent(&rel).detail(ty));
+            }
+        }
+        for r in funcs {
+            let [schema, name] = <[String; 2]>::try_from(r).unwrap_or_default();
+            out.push(
+                Candidate::new(name, Kind::Function)
+                    .parent(&schema)
+                    .detail(&schema),
+            );
+            schemas.insert(schema);
+        }
+        out.extend(schemas.into_iter().map(|s| Candidate::new(s, Kind::Schema)));
+        Ok(out)
+    }
+
     async fn execute(&self, database: Option<&str>, text: &str) -> Result<QueryResult> {
         let db = pick_db(database, &self.default_db).to_string();
         let client = self.client(&db).await?;
@@ -1094,6 +1159,14 @@ mod tests {
         .await?;
         anyhow::ensure!(!d.properties(&[]).await?.is_empty());
         anyhow::ensure!(!d.properties(std::slice::from_ref(&db_s)).await?.is_empty());
+        let words = d.completions(Some(db)).await?;
+        let has = |w: &str, k: Kind, p: &str| {
+            words
+                .iter()
+                .any(|c| c.word == w && c.kind == k && c.parent.as_deref() == Some(p))
+        };
+        anyhow::ensure!(has("book", Kind::Table, "public") && has("book_mv", Kind::View, "public"));
+        anyhow::ensure!(has("title", Kind::Column, "book") && has("add", Kind::Function, "public"));
         let public = Node::new(
             std::slice::from_ref(&db_s),
             "public",
