@@ -5,6 +5,9 @@ A GTK4 + libadwaita app (Rust) for connecting to and maintaining the local datab
 It also connects to MySQL / MariaDB servers and SQLite database files.
 
 The main window follows SSMS / DBeaver: an **Object Explorer** on the left and **document tabs** on the right.
+The sidebar button at the top left of the tabs (or **F9**) shows or hides the Object Explorer, as in Files. On narrow
+windows (below about 720 px) the explorer starts hidden and slides over the tabs when shown; opening a table or query
+from it, or clicking beside it, hides it again.
 
 ### Object Explorer
 
@@ -56,7 +59,7 @@ Right-click a database → **Export…**, or a database or connection → **Impo
 
 | Tab | Contents |
 |---|---|
-| **Query** | A **Database** dropdown (the databases on the server; db index for Redis), an editor with syntax highlighting and suggestions (see below), and a result grid. SQL for Postgres/SQL Server/MySQL/SQLite (`GO` separates SQL Server batches), `runCommand` JSON for MongoDB, Redis commands (one per line), Kafka commands (`topics`, `describe`, `consume`, `produce`, `create-topic`, `delete-topic`). Ctrl+Enter or F5 runs the selected text, or the whole editor when nothing is selected. The toolbar has **Snippets** (ready-made queries for the database: running queries, locks, table sizes, missing indexes, templates, ...), **Beautify**, **Comment**, **Explain** (the query plan, without running the query), Undo / Redo, **Find and replace**, Open / Save / Clear for the editor, and a keyboard button that lists the editor's shortcuts. On narrow windows the tools move into a ⋮ menu and the find bar stacks, so Run stays in reach. Results can be copied or saved as TSV. Open as many Query tabs as you like. |
+| **Query** | A **Database** dropdown (the databases on the server; db index for Redis), an editor with syntax highlighting and suggestions (see below), and a result grid. SQL for Postgres/SQL Server/MySQL/SQLite (`GO` separates SQL Server batches), `runCommand` JSON for MongoDB, Redis commands (one per line), Kafka commands (`topics`, `describe`, `consume`, `produce`, `create-topic`, `delete-topic`). Ctrl+Enter or F5 runs the selected text, or the whole editor when nothing is selected. The toolbar has **Snippets** (ready-made queries for the database: running queries, locks, table sizes, missing indexes, templates, ...), **Beautify**, **Comment**, **Explain** (the query plan, without running the query), Undo / Redo, **Find and replace**, Open / Save / Clear for the editor, and a keyboard button that lists the editor's shortcuts. As the tab narrows, the text tools and then the icon buttons move into a ⋮ menu, so Run stays in reach. Results can be copied or saved as TSV. Open as many Query tabs as you like. |
 | **Properties** | Server, database, table/view, collection, key, or topic. For tables: estimated rows, sizes, owner, last VACUUM/ANALYZE, columns, indexes, constraints, and the foreign keys that reference it. |
 | **Maintenance** | Server version, pod start/stop/restart, the database that actions run against, the driver's built-in actions (VACUUM, backup, FLUSHDB, create/delete topic, ...) and custom actions from the config. Dangerous actions ask for confirmation. |
 | **Log** | `podman logs --tail N <container>`, with a follow mode. |
@@ -77,6 +80,14 @@ The editor is a GtkSourceView with line numbers, bracket matching, and auto-inde
 - **Comment** (Ctrl+/) adds or removes `--` on the lines the selection touches.
 - **Explain** shows the plan with `EXPLAIN` (PostgreSQL, MySQL), `EXPLAIN QUERY PLAN` (SQLite), or `SET SHOWPLAN_TEXT ON` on a separate connection (SQL Server).
 - **Snippets** are inserted after the current text and selected, so Ctrl+Enter runs just the snippet.
+- **Find and replace** (Ctrl+F / Ctrl+H) opens a bar above the editor with a match count ("3 of 12") and options for
+  match case, whole words, and regular expressions (replacements can use `\1` groups). Selected text becomes the
+  search. Enter / Shift+Enter or F3 / Shift+F3 move between matches, Ctrl+Enter in the replace box replaces all,
+  and Escape closes the bar. On narrow tabs the bar stacks and the options move behind a gear button.
+- **Editing**: Undo / Redo (also toolbar buttons), Go to Line (Ctrl+G), duplicate (Ctrl+D), delete (Ctrl+Shift+K),
+  or move (Alt+Up / Alt+Down) the current lines, and change the case of the selection or the word at the cursor
+  (Ctrl+U / Ctrl+L).
+- The **keyboard button** (or Ctrl+?) lists all of the editor's shortcuts; on narrow tabs they open in a dialog.
 - Object names are loaded when the tab opens, when the database field changes, and after a statement that creates, alters, or drops something.
 
 ### Keyboard shortcuts
@@ -113,8 +124,18 @@ cargo install --path . --root ~/.local
 install -Dm644 packaging/dev.local.DbDeck.desktop ~/.local/share/applications/dev.local.DbDeck.desktop
 ```
 
-Requires: Rust 1.88+, gtk4 ≥ 4.12, libadwaita ≥ 1.6, GtkSourceView ≥ 5.4 (development headers), podman.
+Requires: Rust 1.89+, gtk4 ≥ 4.12, libadwaita ≥ 1.6, GtkSourceView ≥ 5.4 (development headers), podman.
 On Fedora: `sudo dnf install gtk4-devel libadwaita-devel gtksourceview5-devel`.
+
+### AppImage
+
+```sh
+packaging/build-appimage.sh   # → target/appimage/DB_Deck-<version>-<arch>.AppImage
+```
+
+The script downloads linuxdeploy and its GTK plugin once (into `target/appimage/tools`), builds a release binary, and
+bundles GTK 4, libadwaita, and GtkSourceView with it. The AppImage runs without FUSE and on distros whose glibc is at
+least as new as the build host's. The version comes from `Cargo.toml`.
 
 ## Customization
 
@@ -223,8 +244,11 @@ src/
     conn_dialog.rs Add / Edit Connection form
     editor.rs      query editor: GtkSourceView, highlighting, completion provider
     find.rs        find / replace bar of the query editor
+    query.rs       Query tab: toolbar (folds into a menu when narrow), editor, results, shortcut list
     transfer.rs    Export / Import dialogs
-    query.rs  properties.rs  maintenance.rs  logs.rs  actions.rs
+    debug.rs       debug-build helpers (DBDECK_* variables below)
+    properties.rs  maintenance.rs  logs.rs  actions.rs
+packaging/         .desktop file, icon, AppImage build script and its GTK hook
 ```
 
 ## Tests
@@ -250,6 +274,18 @@ Debug builds also have helpers for checking the UI without clicking:
 `DBDECK_OPEN=postgres DBDECK_EXPAND=postgres/public DBDECK_TAB=properties DBDECK_SCREENSHOT=/tmp/x.png cargo run`.
 Other variables: `DBDECK_QUERY=<text>`, `DBDECK_TAB=query|properties|maintenance|logs`,
 `DBDECK_TAB=export|import` (the dialogs), `DBDECK_FILTER=<text>`, `DBDECK_ACTION=<action>[:<arg>]` (e.g. `edit-connection:postgres`),
-`DBDECK_TOOL=beautify|comment|explain|snippets` (with `DBDECK_QUERY`: uses that toolbar tool instead of running the text), `DBDECK_COMPLETE=<text>` (opens a Query tab and shows the suggestions at `‸` in the text), and
+`DBDECK_TOOL=beautify|comment|explain|snippets|find|replace|goto|shortcuts|more` (with `DBDECK_QUERY`: uses that
+toolbar tool instead of running the text; `more` opens the ⋮ menu), `DBDECK_COMPLETE=<text>` (opens a Query tab and
+shows the suggestions at `‸` in the text), `DBDECK_SIZE=<width>x<height>` (window size, to check narrow layouts),
+`DBDECK_SIDEBAR=show|hide`, `DBDECK_RESIZE=<column>:<px>` and `DBDECK_SCROLL_X=end` (result grid), and
 `DBDECK_SHOT_DELAY=<ms>`. `DBDECK_EXPAND` paths use node keys (folders start with `@`, e.g.
 `app/public/@tables/users`).
+
+DB Deck runs as a single instance: while another copy is open (an installed AppImage, say), a new one only raises its
+window. To run a debug build next to it, give it its own D-Bus session, config folder, and key file, so it never
+creates a key next to your real one:
+
+```sh
+DBDECK_CONFIG_DIR=/tmp/dbdeck-test DBDECK_KEY_FILE=/tmp/dbdeck-test/key GTK_A11Y=none \
+  dbus-run-session -- cargo run
+```
