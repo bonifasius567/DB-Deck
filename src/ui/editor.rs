@@ -81,6 +81,119 @@ impl Editor {
         all.extend(objects);
         *self.vocab.cands.borrow_mut() = all;
     }
+
+    pub fn undo(&self) {
+        if self.buffer.can_undo() {
+            self.buffer.undo();
+            self.scroll_to_cursor();
+        }
+    }
+
+    pub fn redo(&self) {
+        if self.buffer.can_redo() {
+            self.buffer.redo();
+            self.scroll_to_cursor();
+        }
+    }
+
+    fn scroll_to_cursor(&self) {
+        self.view
+            .scroll_to_mark(&self.buffer.get_insert(), 0.1, false, 0.0, 0.0);
+    }
+
+    /// Start of the first and end of the last line the selection (or cursor) touches.
+    pub fn line_span(&self) -> (gtk::TextIter, gtk::TextIter) {
+        let buffer = &self.buffer;
+        let (mut a, mut b) = buffer.selection_bounds().unwrap_or_else(|| {
+            let i = buffer.iter_at_mark(&buffer.get_insert());
+            (i, i)
+        });
+        // A selection ending at the start of a line does not include that line.
+        if b.starts_line() && b.offset() > a.offset() {
+            b.backward_char();
+        }
+        a.set_line_offset(0);
+        if !b.ends_line() {
+            b.forward_to_line_end();
+        }
+        (a, b)
+    }
+
+    /// Duplicate the selection, or the current line(s) when nothing is selected.
+    pub fn duplicate(&self) {
+        let buffer = &self.buffer;
+        buffer.begin_user_action();
+        if let Some((a, mut b)) = buffer.selection_bounds() {
+            let text = buffer.text(&a, &b, false);
+            let start = b.offset();
+            buffer.insert(&mut b, &text);
+            let a = buffer.iter_at_offset(start);
+            buffer.select_range(&a, &b);
+        } else {
+            // Keep the cursor at the same spot, now in the copy below.
+            let cursor = buffer.iter_at_mark(&buffer.get_insert()).offset();
+            let (a, mut b) = self.line_span();
+            let text = buffer.text(&a, &b, false);
+            buffer.insert(&mut b, &format!("\n{text}"));
+            let moved = cursor + text.chars().count() as i32 + 1;
+            buffer.place_cursor(&buffer.iter_at_offset(moved));
+        }
+        buffer.end_user_action();
+        self.scroll_to_cursor();
+    }
+
+    /// Delete the line(s) the selection or cursor is on.
+    pub fn delete_lines(&self) {
+        let buffer = &self.buffer;
+        let (mut a, mut b) = self.line_span();
+        // Take the line break too: the one after, or before on the last line.
+        if !b.forward_char() && a.backward_char() {
+            a.forward_to_line_end();
+        }
+        buffer.begin_user_action();
+        buffer.delete(&mut a, &mut b);
+        buffer.end_user_action();
+    }
+
+    /// Move the line(s) the selection or cursor is on one line up or down.
+    pub fn move_lines(&self, down: bool) {
+        self.view.emit_move_lines(down);
+        self.scroll_to_cursor();
+    }
+
+    /// Change the selection (or the word at the cursor) to upper or lower case.
+    pub fn change_case(&self, upper: bool) {
+        let buffer = &self.buffer;
+        if !buffer.has_selection() {
+            let mut a = buffer.iter_at_mark(&buffer.get_insert());
+            let mut b = a;
+            if !a.starts_word() {
+                a.backward_word_start();
+            }
+            if !b.ends_word() {
+                b.forward_word_end();
+            }
+            if a.offset() >= b.offset() {
+                return;
+            }
+            buffer.select_range(&a, &b);
+        }
+        self.view.emit_change_case(if upper {
+            sourceview5::ChangeCaseType::Upper
+        } else {
+            sourceview5::ChangeCaseType::Lower
+        });
+    }
+
+    /// Put the cursor at the start of 1-based `line`.
+    pub fn go_to_line(&self, line: i32) {
+        let last = self.buffer.line_count();
+        if let Some(iter) = self.buffer.iter_at_line((line.clamp(1, last.max(1))) - 1) {
+            self.buffer.place_cursor(&iter);
+            self.view.scroll_to_mark(&self.buffer.get_insert(), 0.1, true, 0.0, 0.3);
+        }
+        self.view.grab_focus();
+    }
 }
 
 /// Use the Adwaita scheme matching the app's light/dark style, now and later.

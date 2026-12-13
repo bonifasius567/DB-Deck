@@ -56,7 +56,7 @@ Right-click a database → **Export…**, or a database or connection → **Impo
 
 | Tab | Contents |
 |---|---|
-| **Query** | A **Database** dropdown (the databases on the server; db index for Redis), an editor with syntax highlighting and suggestions (see below), and a result grid. SQL for Postgres/SQL Server/MySQL/SQLite (`GO` separates SQL Server batches), `runCommand` JSON for MongoDB, Redis commands (one per line), Kafka commands (`topics`, `describe`, `consume`, `produce`, `create-topic`, `delete-topic`). Ctrl+Enter or F5 runs the selected text, or the whole editor when nothing is selected. The toolbar has **Snippets** (ready-made queries for the database: running queries, locks, table sizes, missing indexes, templates, ...), **Beautify**, **Comment**, **Explain** (the query plan, without running the query), and Open / Save / Clear for the editor. Results can be copied or saved as TSV. Open as many Query tabs as you like. |
+| **Query** | A **Database** dropdown (the databases on the server; db index for Redis), an editor with syntax highlighting and suggestions (see below), and a result grid. SQL for Postgres/SQL Server/MySQL/SQLite (`GO` separates SQL Server batches), `runCommand` JSON for MongoDB, Redis commands (one per line), Kafka commands (`topics`, `describe`, `consume`, `produce`, `create-topic`, `delete-topic`). Ctrl+Enter or F5 runs the selected text, or the whole editor when nothing is selected. The toolbar has **Snippets** (ready-made queries for the database: running queries, locks, table sizes, missing indexes, templates, ...), **Beautify**, **Comment**, **Explain** (the query plan, without running the query), Undo / Redo, **Find and replace**, Open / Save / Clear for the editor, and a keyboard button that lists the editor's shortcuts. Results can be copied or saved as TSV. Open as many Query tabs as you like. |
 | **Properties** | Server, database, table/view, collection, key, or topic. For tables: estimated rows, sizes, owner, last VACUUM/ANALYZE, columns, indexes, constraints, and the foreign keys that reference it. |
 | **Maintenance** | Server version, pod start/stop/restart, the database that actions run against, the driver's built-in actions (VACUUM, backup, FLUSHDB, create/delete topic, ...) and custom actions from the config. Dangerous actions ask for confirmation. |
 | **Log** | `podman logs --tail N <container>`, with a follow mode. |
@@ -89,6 +89,15 @@ The editor is a GtkSourceView with line numbers, bracket matching, and auto-inde
 | Ctrl+Shift+F | Beautify the query |
 | Ctrl+/ | Comment or uncomment lines |
 | Ctrl+O / Ctrl+S | Open / save the query as a file |
+| Ctrl+Z / Ctrl+Shift+Z (Ctrl+Y) | Undo / redo in the query editor |
+| Ctrl+F / Ctrl+H | Find / find and replace (match case, whole words, regular expressions) |
+| Enter / Shift+Enter, F3 / Shift+F3 | Next / previous match; Escape closes the find bar |
+| Ctrl+G | Go to line |
+| Ctrl+D | Duplicate the line or selection |
+| Ctrl+Shift+K | Delete the line |
+| Alt+Up / Alt+Down | Move the line up / down |
+| Ctrl+U / Ctrl+L | Upper / lower case |
+| Ctrl+? | Show the query editor's shortcuts |
 | Ctrl+W | Close tab |
 | Ctrl+Tab, Ctrl+PgUp/PgDn | Switch tabs |
 | Ctrl+R | Reload config.toml and style.css |
@@ -212,6 +221,7 @@ src/
     tabs.rs        document tabs + pod banner
     conn_dialog.rs Add / Edit Connection form
     editor.rs      query editor: GtkSourceView, highlighting, completion provider
+    find.rs        find / replace bar of the query editor
     transfer.rs    Export / Import dialogs
     query.rs  properties.rs  maintenance.rs  logs.rs  actions.rs
 ```

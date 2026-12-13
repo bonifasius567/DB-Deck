@@ -6,6 +6,7 @@ pub mod conn_dialog;
 pub mod debug;
 pub mod editor;
 pub mod explorer;
+pub mod find;
 pub mod logs;
 pub mod maintenance;
 pub mod properties;

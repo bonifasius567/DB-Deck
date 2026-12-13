@@ -75,3 +75,25 @@
   margin: 6px;
   font-size: 0.95em;
 }
+
+/* Query editor: find bar and keyboard shortcuts */
+.find-bar {
+  border-bottom: 1px solid alpha(currentColor, 0.12);
+}
+.find-bar button.find-option {
+  min-width: 28px;
+  padding-left: 6px;
+  padding-right: 6px;
+  font-family: monospace;
+}
+.shortcuts-list {
+  padding: 8px 10px;
+}
+.shortcuts-list label.keycap {
+  min-width: 18px;
+  padding: 1px 6px;
+  border-radius: 5px;
+  font-size: 0.88em;
+  background: alpha(currentColor, 0.08);
+  box-shadow: inset 0 -1px alpha(currentColor, 0.2);
+}

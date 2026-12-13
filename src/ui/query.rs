@@ -8,6 +8,7 @@ use adw::prelude::*;
 use gtk::{gdk, gio, glib};
 
 use super::editor::Editor;
+use super::find::FindBar;
 use super::{Ctx, dim_label, icon_button};
 use crate::beautify;
 use crate::completion::Syntax;
@@ -18,6 +19,8 @@ pub struct QueryPage {
     pub widget: gtk::Paned,
     ctx: Rc<Ctx>,
     code: Editor,
+    find: Rc<FindBar>,
+    shortcuts: gtk::MenuButton,
     /// Database (or Redis db index) the editor runs against.
     db: DbPicker,
     run_button: gtk::Button,
@@ -99,12 +102,25 @@ impl QueryPage {
         let spacer = gtk::Box::new(gtk::Orientation::Horizontal, 0);
         spacer.set_hexpand(true);
         bar.append(&spacer);
+        let undo_button = icon_button("edit-undo-symbolic", "Undo (Ctrl+Z)");
+        let redo_button = icon_button("edit-redo-symbolic", "Redo (Ctrl+Shift+Z / Ctrl+Y)");
+        let find_button = icon_button("edit-find-symbolic", "Find and replace (Ctrl+F / Ctrl+H)");
+        bar.append(&undo_button);
+        bar.append(&redo_button);
+        bar.append(&find_button);
+        bar.append(&gtk::Separator::new(gtk::Orientation::Vertical));
         let open_button = icon_button("document-open-symbolic", "Open a query file (Ctrl+O)");
         let save_button = icon_button("document-save-symbolic", "Save the query to a file (Ctrl+S)");
         let clear_button = icon_button("edit-clear-all-symbolic", "Clear the editor");
         bar.append(&open_button);
         bar.append(&save_button);
         bar.append(&clear_button);
+        let shortcuts = gtk::MenuButton::builder()
+            .icon_name("input-keyboard-symbolic")
+            .tooltip_text("Keyboard shortcuts (Ctrl+?)")
+            .build();
+        shortcuts.add_css_class("flat");
+        bar.append(&shortcuts);
 
         let spinner = gtk::Spinner::new();
         bar.append(&spinner);
@@ -118,6 +134,16 @@ impl QueryPage {
 
         let code = Editor::new(ctx.driver.syntax());
         let editor = code.view.clone();
+        code.buffer
+            .bind_property("can-undo", &undo_button, "sensitive")
+            .sync_create()
+            .build();
+        code.buffer
+            .bind_property("can-redo", &redo_button, "sensitive")
+            .sync_create()
+            .build();
+        let find = FindBar::new(&code.view, &code.buffer);
+        top.append(&find.widget);
         top.append(
             &gtk::ScrolledWindow::builder()
                 .child(&editor)
@@ -170,6 +196,8 @@ impl QueryPage {
             widget,
             ctx,
             code,
+            find,
+            shortcuts: shortcuts.clone(),
             db,
             run_button,
             snippets: snippets.clone(),
@@ -207,6 +235,22 @@ impl QueryPage {
         let t = this.clone();
         save_button.connect_clicked(move |_| t.save_file());
         let t = this.clone();
+        undo_button.connect_clicked(move |_| t.code.undo());
+        let t = this.clone();
+        redo_button.connect_clicked(move |_| t.code.redo());
+        let t = this.clone();
+        find_button.connect_clicked(move |_| {
+            if t.find.is_open() {
+                t.find.hide();
+            } else {
+                t.find.show(false);
+            }
+        });
+        shortcuts.set_popover(Some(&shortcuts_popover(&shortcut_groups(
+            beautify::can_beautify(syntax),
+            beautify::comment_prefix(syntax).is_some(),
+        ))));
+        let t = this.clone();
         clear_button.connect_clicked(move |_| {
             t.code.buffer.set_text("");
             t.code.view.grab_focus();
@@ -224,24 +268,20 @@ impl QueryPage {
         this.load_completions();
 
         let keys = gtk::EventControllerKey::new();
+        // Capture, so these win over the editor's own key bindings.
+        keys.set_propagation_phase(gtk::PropagationPhase::Capture);
         let t = this.clone();
-        keys.connect_key_pressed(move |_, key, _, mods| {
-            let ctrl_enter = mods.contains(gdk::ModifierType::CONTROL_MASK)
-                && matches!(key, gdk::Key::Return | gdk::Key::KP_Enter);
-            if ctrl_enter || key == gdk::Key::F5 {
-                t.run();
+        keys.connect_key_pressed(move |_, key, _, mods| t.on_key(key, mods));
+        editor.add_controller(keys);
+        // Escape closes the find bar, after the suggestion popup had its chance.
+        let keys = gtk::EventControllerKey::new();
+        let t = this.clone();
+        keys.connect_key_pressed(move |_, key, _, _| {
+            if key == gdk::Key::Escape && t.find.is_open() {
+                t.find.hide();
                 return glib::Propagation::Stop;
             }
-            let ctrl = mods.contains(gdk::ModifierType::CONTROL_MASK);
-            let shift = mods.contains(gdk::ModifierType::SHIFT_MASK);
-            match key.to_lower() {
-                gdk::Key::f if ctrl && shift => t.beautify(),
-                gdk::Key::slash if ctrl => t.toggle_comment(),
-                gdk::Key::o if ctrl && !shift => t.open_file(),
-                gdk::Key::s if ctrl && !shift => t.save_file(),
-                _ => return glib::Propagation::Proceed,
-            }
-            glib::Propagation::Stop
+            glib::Propagation::Proceed
         });
         editor.add_controller(keys);
 
@@ -258,6 +298,72 @@ impl QueryPage {
             glib::spawn_future_local(async move { t.save_tsv().await });
         });
         this
+    }
+
+    /// Editor keyboard shortcuts (listed by [`shortcut_groups`]).
+    fn on_key(self: &Rc<Self>, key: gdk::Key, mods: gdk::ModifierType) -> glib::Propagation {
+        let ctrl = mods.contains(gdk::ModifierType::CONTROL_MASK);
+        let shift = mods.contains(gdk::ModifierType::SHIFT_MASK);
+        let alt = mods.contains(gdk::ModifierType::ALT_MASK);
+        let enter = matches!(key, gdk::Key::Return | gdk::Key::KP_Enter);
+        match key.to_lower() {
+            _ if (ctrl && enter) || key == gdk::Key::F5 => self.run(),
+            gdk::Key::F3 if self.find.is_open() && shift => self.find.previous(),
+            gdk::Key::F3 if self.find.is_open() => self.find.next(),
+            gdk::Key::F3 => self.find.show(false),
+            gdk::Key::Up if alt && !ctrl => self.code.move_lines(false),
+            gdk::Key::Down if alt && !ctrl => self.code.move_lines(true),
+            _ if !ctrl || alt => return glib::Propagation::Proceed,
+            gdk::Key::question => self.shortcuts.popup(),
+            gdk::Key::z if shift => self.code.redo(),
+            gdk::Key::z => self.code.undo(),
+            gdk::Key::y if !shift => self.code.redo(),
+            gdk::Key::f if shift => self.beautify(),
+            gdk::Key::f => self.find.show(false),
+            gdk::Key::h if !shift => self.find.show(true),
+            gdk::Key::g if !shift => self.ask_line(),
+            gdk::Key::d if !shift => self.code.duplicate(),
+            gdk::Key::k if shift => self.code.delete_lines(),
+            gdk::Key::u if !shift => self.code.change_case(true),
+            gdk::Key::l if !shift => self.code.change_case(false),
+            gdk::Key::slash => self.toggle_comment(),
+            gdk::Key::o if !shift => self.open_file(),
+            gdk::Key::s if !shift => self.save_file(),
+            _ => return glib::Propagation::Proceed,
+        }
+        glib::Propagation::Stop
+    }
+
+    /// Ask for a line number and jump to it.
+    fn ask_line(self: &Rc<Self>) {
+        let buffer = &self.code.buffer;
+        let current = buffer.iter_at_mark(&buffer.get_insert()).line() + 1;
+        let last = buffer.line_count();
+        let entry = gtk::Entry::builder()
+            .text(current.to_string())
+            .input_purpose(gtk::InputPurpose::Digits)
+            .activates_default(true)
+            .build();
+        let dialog = adw::AlertDialog::new(
+            Some("Go to Line"),
+            Some(&format!("Line 1 to {last}")),
+        );
+        dialog.set_extra_child(Some(&entry));
+        dialog.add_responses(&[("cancel", "Cancel"), ("go", "Go")]);
+        dialog.set_close_response("cancel");
+        dialog.set_default_response(Some("go"));
+        dialog.set_response_appearance("go", adw::ResponseAppearance::Suggested);
+        let t = self.clone();
+        dialog.connect_response(None, move |_, response| {
+            if response == "go"
+                && let Ok(line) = entry.text().trim().parse::<i32>()
+            {
+                t.code.go_to_line(line);
+            } else {
+                t.code.view.grab_focus();
+            }
+        });
+        dialog.present(self.ctx.window().as_ref());
     }
 
     pub fn text(&self) -> String {
@@ -346,6 +452,10 @@ impl QueryPage {
             "comment" => self.toggle_comment(),
             "explain" => self.explain(),
             "snippets" => self.snippets.popup(),
+            "find" => self.find.show(false),
+            "replace" => self.find.show(true),
+            "shortcuts" => self.shortcuts.popup(),
+            "goto" => self.ask_line(),
             other => eprintln!("dbdeck: unknown DBDECK_TOOL {other}"),
         }
     }
@@ -478,20 +588,8 @@ impl QueryPage {
         let Some(prefix) = beautify::comment_prefix(self.ctx.driver.syntax()) else {
             return;
         };
-        let buffer = &self.code.buffer;
-        let (mut a, mut b) = buffer.selection_bounds().unwrap_or_else(|| {
-            let i = buffer.iter_at_mark(&buffer.get_insert());
-            (i, i)
-        });
-        // A selection ending at the start of a line does not include that line.
-        if b.starts_line() && b.offset() > a.offset() {
-            b.backward_char();
-        }
-        a.set_line_offset(0);
-        if !b.ends_line() {
-            b.forward_to_line_end();
-        }
-        buffer.select_range(&a, &b);
+        let (a, b) = self.code.line_span();
+        self.code.buffer.select_range(&a, &b);
         self.transform(|t| Ok(beautify::toggle_comment(t, prefix)));
     }
 
@@ -824,4 +922,105 @@ fn initial_width<'a>(title: &str, values: impl Iterator<Item = Option<&'a String
         .max()
         .unwrap_or(0);
     (chars * CHAR_PX + PADDING_PX).clamp(80, 480) as i32
+}
+
+/// The Query editor's shortcuts, by group: (keys, what they do). Keys are
+/// joined by `+`; alternatives are separated by ` / `.
+fn shortcut_groups(beautify: bool, comment: bool) -> Vec<(&'static str, Vec<(&'static str, &'static str)>)> {
+    let mut query = vec![
+        ("Ctrl+Enter / F5", "Run the selection or the whole query"),
+        ("Ctrl+Space", "Show suggestions"),
+    ];
+    if beautify {
+        query.push(("Ctrl+Shift+F", "Beautify"));
+    }
+    if comment {
+        query.push(("Ctrl+/", "Comment or uncomment lines"));
+    }
+    query.extend([
+        ("Ctrl+O", "Open a query file"),
+        ("Ctrl+S", "Save the query to a file"),
+    ]);
+    vec![
+        ("Query", query),
+        (
+            "Edit",
+            vec![
+                ("Ctrl+Z", "Undo"),
+                ("Ctrl+Shift+Z / Ctrl+Y", "Redo"),
+                ("Ctrl+X", "Cut"),
+                ("Ctrl+C", "Copy"),
+                ("Ctrl+V", "Paste"),
+                ("Ctrl+A", "Select all"),
+                ("Ctrl+D", "Duplicate line or selection"),
+                ("Ctrl+Shift+K", "Delete line"),
+                ("Alt+↑ / Alt+↓", "Move line up / down"),
+                ("Tab / Shift+Tab", "Indent / unindent"),
+                ("Ctrl+U", "Upper case"),
+                ("Ctrl+L", "Lower case"),
+            ],
+        ),
+        (
+            "Find",
+            vec![
+                ("Ctrl+F", "Find"),
+                ("Ctrl+H", "Find and replace"),
+                ("Enter / F3", "Next match"),
+                ("Shift+Enter / Shift+F3", "Previous match"),
+                ("Ctrl+Enter", "Replace all (in the replace box)"),
+                ("Escape", "Close the find bar"),
+                ("Ctrl+G", "Go to line"),
+            ],
+        ),
+        ("General", vec![("Ctrl+?", "Show keyboard shortcuts")]),
+    ]
+}
+
+/// A popover listing `groups` with each key drawn as a keycap: the "Edit"
+/// group on the right, the others on the left.
+fn shortcuts_popover(
+    groups: &[(&'static str, Vec<(&'static str, &'static str)>)],
+) -> gtk::Popover {
+    let columns = gtk::Box::new(gtk::Orientation::Horizontal, 36);
+    columns.add_css_class("shortcuts-list");
+    let new_grid = || {
+        gtk::Grid::builder()
+            .column_spacing(20)
+            .row_spacing(4)
+            .valign(gtk::Align::Start)
+            .build()
+    };
+    let (left, right) = (new_grid(), new_grid());
+    let mut rows_used = [0, 0];
+    for (title, rows) in groups {
+        let side = usize::from(*title == "Edit");
+        let grid = if side == 1 { &right } else { &left };
+        let row = &mut rows_used[side];
+        let heading = gtk::Label::builder().label(*title).xalign(0.0).build();
+        heading.add_css_class("heading");
+        if *row > 0 {
+            heading.set_margin_top(10);
+        }
+        grid.attach(&heading, 0, *row, 2, 1);
+        *row += 1;
+        for (keys, what) in rows {
+            let caps = gtk::Box::new(gtk::Orientation::Horizontal, 3);
+            for (n, alternative) in keys.split(" / ").enumerate() {
+                if n > 0 {
+                    caps.append(&dim_label("/"));
+                }
+                for key in alternative.split('+').filter(|k| !k.is_empty()) {
+                    let cap = gtk::Label::new(Some(key));
+                    cap.add_css_class("keycap");
+                    caps.append(&cap);
+                }
+            }
+            grid.attach(&caps, 0, *row, 1, 1);
+            grid.attach(&gtk::Label::builder().label(*what).xalign(0.0).build(), 1, *row, 1, 1);
+            *row += 1;
+        }
+    }
+    columns.append(&left);
+    columns.append(&right);
+    gtk::Popover::builder().child(&columns).build()
 }
