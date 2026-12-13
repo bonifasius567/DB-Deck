@@ -15,6 +15,7 @@
 //! `DBDECK_RESIZE=<column>:<px>`  set the width of a result grid column, as dragging
 //!   its header border does (applied 1.5 s before the screenshot)
 //! `DBDECK_SCROLL_X=end`  scroll the result grid to its right edge before the screenshot
+//! `DBDECK_SIDEBAR=<show|hide>`  show or hide the Object Explorer after 2.5 s
 //! `DBDECK_SIZE=<width>x<height>`  resize the window first (to check narrow layouts)
 //! `DBDECK_SCREENSHOT=<file.png>`  save a PNG of the window after `DBDECK_SHOT_DELAY` ms
 //!   (default 4000), then quit
@@ -35,6 +36,12 @@ pub fn autopilot(win: &Rc<Window>) {
         Some((w.parse::<i32>().ok()?, h.parse::<i32>().ok()?))
     }) {
         win.window.set_default_size(w, h);
+    }
+    if let Some(sidebar) = env("DBDECK_SIDEBAR") {
+        let split = win.split.clone();
+        glib::timeout_add_local_once(Duration::from_millis(2500), move || {
+            split.set_show_sidebar(sidebar == "show")
+        });
     }
     if let Some(id) = env("DBDECK_OPEN") {
         let path: Vec<String> = env("DBDECK_EXPAND")

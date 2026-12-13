@@ -16,7 +16,7 @@ use crate::{driver, runtime};
 
 pub struct Window {
     pub window: adw::ApplicationWindow,
-    split: adw::NavigationSplitView,
+    pub(super) split: adw::OverlaySplitView,
     toasts: adw::ToastOverlay,
     pub explorer: Rc<Explorer>,
     pub tabs: Rc<Tabs>,
@@ -71,6 +71,14 @@ impl Window {
             .title_widget(&adw::WindowTitle::new("DB Deck", "Object Explorer"))
             .build();
         side_header.pack_end(&menu_button);
+        // On narrow windows the sidebar can cover everything: a way back out.
+        let sidebar_hide = gtk::ToggleButton::builder()
+            .icon_name("sidebar-show-symbolic")
+            .tooltip_text("Hide Object Explorer (F9)")
+            .action_name("win.toggle-sidebar")
+            .visible(false)
+            .build();
+        side_header.pack_start(&sidebar_hide);
         let refresh = super::icon_button("view-refresh-symbolic", "Check pod status");
         side_header.pack_start(&refresh);
         let add_conn = super::icon_button("list-add-symbolic", "Add connection");
@@ -79,10 +87,6 @@ impl Window {
         let side_toolbar = adw::ToolbarView::new();
         side_toolbar.add_top_bar(&side_header);
         side_toolbar.set_content(Some(&explorer.widget));
-        let sidebar = adw::NavigationPage::builder()
-            .title("Object Explorer")
-            .child(&side_toolbar)
-            .build();
 
         // ── content: tabs ──
         let status = adw::StatusPage::builder()
@@ -100,6 +104,13 @@ impl Window {
         let header = adw::HeaderBar::builder().title_widget(&title).build();
         let new_query = super::icon_button("tab-new-symbolic", "New query (Ctrl+N)");
         new_query.set_action_name(Some("win.new-query"));
+        // Shows / hides the Object Explorer, as in Files (F9).
+        let sidebar_toggle = gtk::ToggleButton::builder()
+            .icon_name("sidebar-show-symbolic")
+            .tooltip_text("Show Object Explorer (F9)")
+            .action_name("win.toggle-sidebar")
+            .build();
+        header.pack_start(&sidebar_toggle);
         header.pack_start(&new_query);
         let tab_bar = adw::TabBar::builder()
             .view(&tabs.view)
@@ -109,10 +120,6 @@ impl Window {
         content_toolbar.add_top_bar(&header);
         content_toolbar.add_top_bar(&tab_bar);
         content_toolbar.set_content(Some(&stack));
-        let content = adw::NavigationPage::builder()
-            .title("DB Deck")
-            .child(&content_toolbar)
-            .build();
 
         {
             let (stack, tab_bar, title, tabs_w) = (
@@ -142,14 +149,18 @@ impl Window {
             tabs.view.connect_selected_page_notify(move |v| update(v));
         }
 
-        let split = adw::NavigationSplitView::builder()
-            .sidebar(&sidebar)
-            .content(&content)
+        let split = adw::OverlaySplitView::builder()
+            .sidebar(&side_toolbar)
+            .content(&content_toolbar)
             .min_sidebar_width(260.0)
             .max_sidebar_width(420.0)
             .sidebar_width_fraction(0.28)
             .build();
         toasts.set_child(Some(&split));
+        split
+            .bind_property("collapsed", &sidebar_hide, "visible")
+            .sync_create()
+            .build();
 
         let window = adw::ApplicationWindow::builder()
             .application(app)
@@ -165,7 +176,9 @@ impl Window {
             720.0,
             adw::LengthUnit::Sp,
         ));
+        // Narrow: the sidebar slides over the tabs, hidden until toggled.
         bp.add_setter(&split, "collapsed", Some(&true.to_value()));
+        bp.add_setter(&split, "show-sidebar", Some(&false.to_value()));
         window.add_breakpoint(bp);
 
         let css_user = gtk::CssProvider::new();
@@ -188,12 +201,12 @@ impl Window {
         });
         pod_target.replace(Rc::downgrade(&this));
 
-        // On narrow windows, opening a tab shows the content page.
+        // On narrow windows, opening a tab hides the sidebar over it.
         {
             let split = this.split.clone();
             this.tabs.view.connect_selected_page_notify(move |v| {
                 if v.selected_page().is_some() && split.is_collapsed() {
-                    split.set_show_content(true);
+                    split.set_show_sidebar(false);
                 }
             });
         }
@@ -249,8 +262,11 @@ impl Window {
             }
         });
         self.window.add_action(&edit);
+        self.window
+            .add_action(&gio::PropertyAction::new("toggle-sidebar", &self.split, "show-sidebar"));
         if let Some(app) = self.window.application() {
             app.set_accels_for_action("win.reload", &["<Ctrl>r"]);
+            app.set_accels_for_action("win.toggle-sidebar", &["F9"]);
             app.set_accels_for_action("win.new-query", &["<Ctrl>n", "<Ctrl>t"]);
             app.set_accels_for_action("win.close-tab", &["<Ctrl>w"]);
             app.set_accels_for_action("window.close", &["<Ctrl>q"]);
@@ -427,6 +443,7 @@ impl Window {
                 "Object menu: scripts, properties, refresh, pod",
             ),
             ("F5 in the tree", "Refresh the selected node"),
+            ("F9", "Show or hide the Object Explorer"),
             ("Ctrl+R", "Reload config.toml and style.css"),
             ("Ctrl+Q", "Quit"),
         ];

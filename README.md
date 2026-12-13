@@ -100,6 +100,7 @@ The editor is a GtkSourceView with line numbers, bracket matching, and auto-inde
 | Ctrl+? | Show the query editor's shortcuts |
 | Ctrl+W | Close tab |
 | Ctrl+Tab, Ctrl+PgUp/PgDn | Switch tabs |
+| F9 | Show or hide the Object Explorer (on narrow windows it slides over the tabs) |
 | Ctrl+R | Reload config.toml and style.css |
 | Ctrl+Q | Quit |
 
