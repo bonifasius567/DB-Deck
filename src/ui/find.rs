@@ -17,6 +17,9 @@ pub struct FindBar {
     replace_entry: gtk::Entry,
     replace_row: gtk::Box,
     count: gtk::Label,
+    find_row: gtk::Box,
+    options: gtk::Box,
+    options_menu: gtk::MenuButton,
 }
 
 impl FindBar {
@@ -62,22 +65,50 @@ impl FindBar {
         toggle_replace.add_css_class("flat");
         let close = icon_button("window-close-symbolic", "Close (Escape)");
 
+        // The same options as check boxes, for narrow pages.
+        let options_list = gtk::Box::new(gtk::Orientation::Vertical, 2);
+        for (property, label) in [
+            ("case-sensitive", "Match case"),
+            ("at-word-boundaries", "Whole words only"),
+            ("regex-enabled", "Regular expression"),
+        ] {
+            let check = gtk::CheckButton::with_label(label);
+            settings
+                .bind_property(property, &check, "active")
+                .bidirectional()
+                .sync_create()
+                .build();
+            options_list.append(&check);
+        }
+        let options_menu = gtk::MenuButton::builder()
+            .icon_name("emblem-system-symbolic")
+            .tooltip_text("Search options")
+            .popover(&gtk::Popover::builder().child(&options_list).build())
+            .visible(false)
+            .build();
+        options_menu.add_css_class("flat");
+
+        // Entry, then the buttons: side by side, or stacked on narrow pages.
         let find_row = gtk::Box::new(gtk::Orientation::Horizontal, 4);
         find_row.append(&entry);
-        find_row.append(&prev);
-        find_row.append(&next);
-        find_row.append(&count);
+        let buttons = gtk::Box::new(gtk::Orientation::Horizontal, 4);
+        buttons.set_hexpand(true);
+        buttons.append(&prev);
+        buttons.append(&next);
+        buttons.append(&count);
         let options = gtk::Box::new(gtk::Orientation::Horizontal, 0);
         options.add_css_class("linked");
         options.append(&case);
         options.append(&word);
         options.append(&regex);
-        find_row.append(&options);
+        buttons.append(&options);
         let spacer = gtk::Box::new(gtk::Orientation::Horizontal, 0);
         spacer.set_hexpand(true);
-        find_row.append(&spacer);
-        find_row.append(&toggle_replace);
-        find_row.append(&close);
+        buttons.append(&spacer);
+        buttons.append(&options_menu);
+        buttons.append(&toggle_replace);
+        buttons.append(&close);
+        find_row.append(&buttons);
 
         // ── replace row ─────────────────────────────────────────
         let replace_entry = gtk::Entry::builder()
@@ -119,6 +150,9 @@ impl FindBar {
             replace_entry,
             replace_row,
             count,
+            find_row,
+            options,
+            options_menu,
         });
 
         // ── wiring ──────────────────────────────────────────────
@@ -197,6 +231,18 @@ impl FindBar {
             widget.add_controller(keys);
         }
         this
+    }
+
+    /// Narrow layout: the entries take the full width, with the buttons
+    /// below the search box and the options in a menu.
+    pub fn add_narrow_setters(&self, bp: &adw::Breakpoint) {
+        bp.add_setter(&self.find_row, "orientation", Some(&gtk::Orientation::Vertical.to_value()));
+        for entry in [self.entry.upcast_ref::<gtk::Widget>(), self.replace_entry.upcast_ref()] {
+            bp.add_setter(entry, "hexpand", Some(&true.to_value()));
+            bp.add_setter(entry, "width-chars", Some(&6.to_value()));
+        }
+        bp.add_setter(&self.options, "visible", Some(&false.to_value()));
+        bp.add_setter(&self.options_menu, "visible", Some(&true.to_value()));
     }
 
     pub fn is_open(&self) -> bool {

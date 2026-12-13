@@ -5,7 +5,7 @@
 //! `DBDECK_TAB=<query|properties|maintenance|logs|export|import>`  open a tab (or the
 //!   Export / Import dialog) for the selected node
 //! `DBDECK_QUERY=<text>`  open a Query tab for the connection and run text
-//! `DBDECK_TOOL=<beautify|comment|explain|snippets|find|replace|shortcuts|goto>`  with DBDECK_QUERY: put the text in
+//! `DBDECK_TOOL=<beautify|comment|explain|snippets|find|replace|shortcuts|goto|more>`  with DBDECK_QUERY: put the text in
 //!   the editor without running it, then use that Query-tab tool
 //! `DBDECK_COMPLETE=<text>`  open a Query tab with text (not run) and show the
 //!   suggestion popup at `‸` in the text (or at its end)
@@ -15,6 +15,7 @@
 //! `DBDECK_RESIZE=<column>:<px>`  set the width of a result grid column, as dragging
 //!   its header border does (applied 1.5 s before the screenshot)
 //! `DBDECK_SCROLL_X=end`  scroll the result grid to its right edge before the screenshot
+//! `DBDECK_SIZE=<width>x<height>`  resize the window first (to check narrow layouts)
 //! `DBDECK_SCREENSHOT=<file.png>`  save a PNG of the window after `DBDECK_SHOT_DELAY` ms
 //!   (default 4000), then quit
 
@@ -29,6 +30,12 @@ use super::window::Window;
 
 pub fn autopilot(win: &Rc<Window>) {
     let env = |k: &str| std::env::var(k).ok().filter(|v| !v.is_empty());
+    if let Some((w, h)) = env("DBDECK_SIZE").and_then(|s| {
+        let (w, h) = s.split_once('x')?;
+        Some((w.parse::<i32>().ok()?, h.parse::<i32>().ok()?))
+    }) {
+        win.window.set_default_size(w, h);
+    }
     if let Some(id) = env("DBDECK_OPEN") {
         let path: Vec<String> = env("DBDECK_EXPAND")
             .map(|p| p.split('/').map(str::to_owned).collect())
@@ -120,6 +127,19 @@ pub fn autopilot(win: &Rc<Window>) {
                 adjust_grid(&window, resize.as_deref(), scroll_x.is_some())
             });
         }
+        // Redraw everything first, so no widget is captured from an old frame.
+        let w = window.clone();
+        glib::timeout_add_local_once(Duration::from_millis(delay.saturating_sub(500)), move || {
+            let mut stack = vec![w.upcast::<gtk::Widget>()];
+            while let Some(widget) = stack.pop() {
+                widget.queue_draw();
+                let mut child = widget.first_child();
+                while let Some(c) = child {
+                    child = c.next_sibling();
+                    stack.push(c);
+                }
+            }
+        });
         glib::timeout_add_local_once(Duration::from_millis(delay), move || {
             if let Err(e) = screenshot(&window, &path) {
                 eprintln!("dbdeck: screenshot failed: {e}");

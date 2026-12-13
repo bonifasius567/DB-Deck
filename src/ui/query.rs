@@ -15,12 +15,27 @@ use crate::completion::Syntax;
 use crate::model::QueryResult;
 use crate::runtime;
 
+/// Below this page width (in sp) the text tools move into the overflow menu;
+/// below the narrow one the icon buttons follow. A database picker adds to both.
+const MEDIUM_WIDTH: f64 = 820.0;
+const NARROW_WIDTH: f64 = 500.0;
+const DB_PICKER_WIDTH: f64 = 220.0;
+
+/// A titled group of (keys, what they do) for the shortcut list.
+type ShortcutGroup = (&'static str, Vec<(&'static str, &'static str)>);
+type ShortcutGroups = Vec<ShortcutGroup>;
+/// Below this the find bar stacks its buttons under the search box.
+const FIND_NARROW_WIDTH: f64 = 640.0;
+
 pub struct QueryPage {
-    pub widget: gtk::Paned,
+    /// Adapts the toolbar, find bar and shortcut list to the page width.
+    pub widget: adw::BreakpointBin,
     ctx: Rc<Ctx>,
     code: Editor,
     find: Rc<FindBar>,
     shortcuts: gtk::MenuButton,
+    #[cfg_attr(not(debug_assertions), allow(dead_code))]
+    overflow: gtk::MenuButton,
     /// Database (or Redis db index) the editor runs against.
     db: DbPicker,
     run_button: gtk::Button,
@@ -45,12 +60,14 @@ impl QueryPage {
         bar.add_css_class("toolbar-row");
 
         let db = DbPicker::new(ctx.conn.database.clone().filter(|d| !d.trim().is_empty()));
-        if let Some(label) = ctx.driver.context_label() {
+        let db_label = ctx.driver.context_label().map(|label| {
             db.dropdown
                 .set_tooltip_text(Some(&format!("{label} the command runs in")));
-            bar.append(&dim_label(label));
+            let l = dim_label(label);
+            bar.append(&l);
             bar.append(&db.dropdown);
-        }
+            l
+        });
 
         // ── tools ───────────────────────────────────────────────
         let syntax = ctx.driver.syntax();
@@ -98,6 +115,14 @@ impl QueryPage {
         tools.append(&comment_button);
         tools.append(&explain_button);
         bar.append(&tools);
+        // Holds whatever no longer fits on narrow pages.
+        let overflow = gtk::MenuButton::builder()
+            .icon_name("view-more-symbolic")
+            .tooltip_text("More tools")
+            .visible(false)
+            .build();
+        overflow.add_css_class("flat");
+        bar.append(&overflow);
 
         let spacer = gtk::Box::new(gtk::Orientation::Horizontal, 0);
         spacer.set_hexpand(true);
@@ -108,7 +133,8 @@ impl QueryPage {
         bar.append(&undo_button);
         bar.append(&redo_button);
         bar.append(&find_button);
-        bar.append(&gtk::Separator::new(gtk::Orientation::Vertical));
+        let separator = gtk::Separator::new(gtk::Orientation::Vertical);
+        bar.append(&separator);
         let open_button = icon_button("document-open-symbolic", "Open a query file (Ctrl+O)");
         let save_button = icon_button("document-save-symbolic", "Save the query to a file (Ctrl+S)");
         let clear_button = icon_button("edit-clear-all-symbolic", "Clear the editor");
@@ -183,13 +209,18 @@ impl QueryPage {
         result_stack.add_named(&result_scroll, Some("table"));
         bottom.append(&result_stack);
 
-        let widget = gtk::Paned::builder()
+        let paned = gtk::Paned::builder()
             .orientation(gtk::Orientation::Vertical)
             .start_child(&top)
             .end_child(&bottom)
             .position(200)
             .shrink_start_child(false)
             .shrink_end_child(false)
+            .build();
+        let widget = adw::BreakpointBin::builder()
+            .child(&paned)
+            .width_request(300)
+            .height_request(150)
             .build();
 
         let this = Rc::new(Self {
@@ -198,6 +229,7 @@ impl QueryPage {
             code,
             find,
             shortcuts: shortcuts.clone(),
+            overflow: overflow.clone(),
             db,
             run_button,
             snippets: snippets.clone(),
@@ -246,10 +278,95 @@ impl QueryPage {
                 t.find.show(false);
             }
         });
-        shortcuts.set_popover(Some(&shortcuts_popover(&shortcut_groups(
-            beautify::can_beautify(syntax),
-            beautify::comment_prefix(syntax).is_some(),
-        ))));
+        let shortcut_list = shortcuts_list(&this.shortcut_groups());
+        shortcuts.set_popover(Some(
+            &gtk::Popover::builder()
+                .child(
+                    &gtk::ScrolledWindow::builder()
+                        .child(&shortcut_list)
+                        .hscrollbar_policy(gtk::PolicyType::Never)
+                        .propagate_natural_height(true)
+                        .propagate_natural_width(true)
+                        .max_content_height(560)
+                        .build(),
+                )
+                .build(),
+        ));
+
+        // ── narrow pages ────────────────────────────────────────
+        this.add_actions();
+        let text_tools: Vec<gtk::Widget> = [
+            snippets.upcast_ref::<gtk::Widget>(),
+            beautify_button.upcast_ref(),
+            comment_button.upcast_ref(),
+            explain_button.upcast_ref(),
+        ]
+        .into_iter()
+        .filter(|w| w.is_visible())
+        .cloned()
+        .collect();
+        let icon_tools: Vec<gtk::Widget> = [
+            undo_button.upcast_ref::<gtk::Widget>(),
+            redo_button.upcast_ref(),
+            find_button.upcast_ref(),
+            separator.upcast_ref(),
+            open_button.upcast_ref(),
+            save_button.upcast_ref(),
+            clear_button.upcast_ref(),
+            shortcuts.upcast_ref(),
+        ]
+        .into_iter()
+        .chain(db_label.as_ref().map(|l| l.upcast_ref()))
+        .cloned()
+        .collect();
+        // Each part folds up below its own width. Only the last matching
+        // breakpoint applies, so one is made per width, widest first, each
+        // with the setters of every part folded at that width.
+        let extra = if db_label.is_some() { DB_PICKER_WIDTH } else { 0.0 };
+        let (medium, narrow) = (MEDIUM_WIDTH + extra, NARROW_WIDTH + extra);
+        let mut widths = vec![medium, narrow, FIND_NARROW_WIDTH];
+        widths.sort_by(|a, b| b.total_cmp(a));
+        widths.dedup();
+        for width in widths {
+            let bp = adw::Breakpoint::new(adw::BreakpointCondition::new_length(
+                adw::BreakpointConditionLengthType::MaxWidth,
+                width,
+                adw::LengthUnit::Sp,
+            ));
+            if width <= medium {
+                let narrow = width <= narrow;
+                let hidden = text_tools
+                    .iter()
+                    .chain(icon_tools.iter().filter(|_| narrow));
+                for w in hidden {
+                    bp.add_setter(w, "visible", Some(&false.to_value()));
+                }
+                let menu = this.overflow_menu(narrow);
+                bp.add_setter(&overflow, "visible", Some(&(menu.n_items() > 0).to_value()));
+                bp.add_setter(&overflow, "menu-model", Some(&menu.to_value()));
+                bp.add_setter(&shortcut_list, "orientation", Some(&gtk::Orientation::Vertical.to_value()));
+            }
+            if width <= FIND_NARROW_WIDTH {
+                this.find.add_narrow_setters(&bp);
+            }
+            this.widget.add_breakpoint(bp);
+        }
+        // Give the editor room when the find bar opens on a short page.
+        let (find_widget, bar_ref) = (this.find.widget.clone(), bar.clone());
+        this.find.widget.connect_reveal_child_notify(move |r| {
+            if !r.reveals_child() {
+                return;
+            }
+            let width = paned.width();
+            let find_height = find_widget
+                .child()
+                .map_or(0, |c| c.measure(gtk::Orientation::Vertical, width).1);
+            let need = bar_ref.height() + find_height + 120;
+            let max = paned.height() - 120;
+            if paned.position() < need && max > paned.position() {
+                paned.set_position(need.min(max));
+            }
+        });
         let t = this.clone();
         clear_button.connect_clicked(move |_| {
             t.code.buffer.set_text("");
@@ -314,7 +431,7 @@ impl QueryPage {
             gdk::Key::Up if alt && !ctrl => self.code.move_lines(false),
             gdk::Key::Down if alt && !ctrl => self.code.move_lines(true),
             _ if !ctrl || alt => return glib::Propagation::Proceed,
-            gdk::Key::question => self.shortcuts.popup(),
+            gdk::Key::question => self.show_shortcuts(),
             gdk::Key::z if shift => self.code.redo(),
             gdk::Key::z => self.code.undo(),
             gdk::Key::y if !shift => self.code.redo(),
@@ -364,6 +481,134 @@ impl QueryPage {
             }
         });
         dialog.present(self.ctx.window().as_ref());
+    }
+
+    fn shortcut_groups(&self) -> ShortcutGroups {
+        let syntax = self.ctx.driver.syntax();
+        shortcut_groups(
+            beautify::can_beautify(syntax),
+            beautify::comment_prefix(syntax).is_some(),
+        )
+    }
+
+    /// The shortcut popover, or a dialog when its button is in the overflow menu.
+    fn show_shortcuts(&self) {
+        if self.shortcuts.is_mapped() {
+            self.shortcuts.popup();
+            return;
+        }
+        let list = shortcuts_list(&self.shortcut_groups());
+        list.set_orientation(gtk::Orientation::Vertical);
+        let view = adw::ToolbarView::new();
+        view.add_top_bar(&adw::HeaderBar::new());
+        view.set_content(Some(
+            &gtk::ScrolledWindow::builder()
+                .child(&list)
+                .hscrollbar_policy(gtk::PolicyType::Never)
+                .propagate_natural_height(true)
+                .build(),
+        ));
+        let dialog = adw::Dialog::builder()
+            .title("Keyboard Shortcuts")
+            .child(&view)
+            .content_width(460)
+            .content_height(640)
+            .build();
+        dialog.present(self.ctx.window().as_ref());
+    }
+
+    /// `query.*` actions, used by the overflow menu.
+    fn add_actions(self: &Rc<Self>) {
+        let group = gio::SimpleActionGroup::new();
+        let add = |name: &str, f: fn(&Rc<Self>)| {
+            let action = gio::SimpleAction::new(name, None);
+            let weak = Rc::downgrade(self);
+            action.connect_activate(move |_, _| {
+                if let Some(t) = weak.upgrade() {
+                    f(&t);
+                }
+            });
+            group.add_action(&action);
+            action
+        };
+        add("beautify", |t| t.beautify());
+        add("comment", |t| t.toggle_comment());
+        add("explain", |t| t.explain());
+        add("find", |t| t.find.show(false));
+        add("replace", |t| t.find.show(true));
+        add("go-to-line", |t| t.ask_line());
+        add("open", |t| t.open_file());
+        add("save", |t| t.save_file());
+        add("clear", |t| {
+            t.code.buffer.set_text("");
+            t.code.view.grab_focus();
+        });
+        add("shortcuts", |t| t.show_shortcuts());
+        let undo = add("undo", |t| t.code.undo());
+        let redo = add("redo", |t| t.code.redo());
+        let buffer = &self.code.buffer;
+        buffer.bind_property("can-undo", &undo, "enabled").sync_create().build();
+        buffer.bind_property("can-redo", &redo, "enabled").sync_create().build();
+
+        let snippet = gio::SimpleAction::new("snippet", Some(glib::VariantTy::UINT32));
+        let weak = Rc::downgrade(self);
+        snippet.connect_activate(move |_, arg| {
+            if let (Some(t), Some(i)) = (weak.upgrade(), arg.and_then(|a| a.get::<u32>())) {
+                let snippets = t.ctx.driver.snippets();
+                if let Some((_, text)) = snippets.get(i as usize) {
+                    t.insert_snippet(text);
+                }
+            }
+        });
+        group.add_action(&snippet);
+        self.widget.insert_action_group("query", Some(&group));
+    }
+
+    /// The overflow menu: the text tools, plus the icon tools when `narrow`.
+    fn overflow_menu(&self, narrow: bool) -> gio::Menu {
+        let syntax = self.ctx.driver.syntax();
+        let menu = gio::Menu::new();
+        let tools = gio::Menu::new();
+        let snippets = self.ctx.driver.snippets();
+        if !snippets.is_empty() {
+            let list = gio::Menu::new();
+            for (i, (label, _)) in snippets.iter().enumerate() {
+                let item = gio::MenuItem::new(Some(&label.replace('_', "__")), None);
+                item.set_action_and_target_value(Some("query.snippet"), Some(&(i as u32).to_variant()));
+                list.append_item(&item);
+            }
+            tools.append_submenu(Some("Snippets"), &list);
+        }
+        if beautify::can_beautify(syntax) {
+            tools.append(Some("Beautify"), Some("query.beautify"));
+        }
+        if beautify::comment_prefix(syntax).is_some() {
+            tools.append(Some("Comment"), Some("query.comment"));
+        }
+        if self.ctx.driver.can_explain() {
+            tools.append(Some("Explain"), Some("query.explain"));
+        }
+        if tools.n_items() > 0 {
+            menu.append_section(None, &tools);
+        }
+        if narrow {
+            let edit = gio::Menu::new();
+            edit.append(Some("Undo"), Some("query.undo"));
+            edit.append(Some("Redo"), Some("query.redo"));
+            edit.append(Some("Find"), Some("query.find"));
+            edit.append(Some("Find and Replace"), Some("query.replace"));
+            edit.append(Some("Go to Line…"), Some("query.go-to-line"));
+            menu.append_section(None, &edit);
+            let file = gio::Menu::new();
+            file.append(Some("Open…"), Some("query.open"));
+            file.append(Some("Save…"), Some("query.save"));
+            file.append(Some("Clear"), Some("query.clear"));
+            menu.append_section(None, &file);
+            let help = gio::Menu::new();
+            help.append(Some("Keyboard Shortcuts"), Some("query.shortcuts"));
+            menu.append_section(None, &help);
+        }
+        menu
     }
 
     pub fn text(&self) -> String {
@@ -454,7 +699,8 @@ impl QueryPage {
             "snippets" => self.snippets.popup(),
             "find" => self.find.show(false),
             "replace" => self.find.show(true),
-            "shortcuts" => self.shortcuts.popup(),
+            "shortcuts" => self.show_shortcuts(),
+            "more" => self.overflow.popup(),
             "goto" => self.ask_line(),
             other => eprintln!("dbdeck: unknown DBDECK_TOOL {other}"),
         }
@@ -926,7 +1172,7 @@ fn initial_width<'a>(title: &str, values: impl Iterator<Item = Option<&'a String
 
 /// The Query editor's shortcuts, by group: (keys, what they do). Keys are
 /// joined by `+`; alternatives are separated by ` / `.
-fn shortcut_groups(beautify: bool, comment: bool) -> Vec<(&'static str, Vec<(&'static str, &'static str)>)> {
+fn shortcut_groups(beautify: bool, comment: bool) -> ShortcutGroups {
     let mut query = vec![
         ("Ctrl+Enter / F5", "Run the selection or the whole query"),
         ("Ctrl+Space", "Show suggestions"),
@@ -976,35 +1222,45 @@ fn shortcut_groups(beautify: bool, comment: bool) -> Vec<(&'static str, Vec<(&'s
     ]
 }
 
-/// A popover listing `groups` with each key drawn as a keycap: the "Edit"
-/// group on the right, the others on the left.
-fn shortcuts_popover(
-    groups: &[(&'static str, Vec<(&'static str, &'static str)>)],
-) -> gtk::Popover {
-    let columns = gtk::Box::new(gtk::Orientation::Horizontal, 36);
+/// `groups` with each key drawn as a keycap, in two columns (Edit and General
+/// on the right); set the box vertical for one column.
+fn shortcuts_list(groups: &[ShortcutGroup]) -> gtk::Box {
+    let columns = gtk::Box::builder()
+        .orientation(gtk::Orientation::Horizontal)
+        .spacing(36)
+        .build();
     columns.add_css_class("shortcuts-list");
-    let new_grid = || {
-        gtk::Grid::builder()
-            .column_spacing(20)
-            .row_spacing(4)
-            .valign(gtk::Align::Start)
+    let new_column = || {
+        gtk::Box::builder()
+            .orientation(gtk::Orientation::Vertical)
+            .spacing(4)
+            .width_request(280)
             .build()
     };
-    let (left, right) = (new_grid(), new_grid());
-    let mut rows_used = [0, 0];
+    let (left, right) = (new_column(), new_column());
     for (title, rows) in groups {
-        let side = usize::from(*title == "Edit");
-        let grid = if side == 1 { &right } else { &left };
-        let row = &mut rows_used[side];
+        let column = if matches!(*title, "Edit" | "General") { &right } else { &left };
         let heading = gtk::Label::builder().label(*title).xalign(0.0).build();
         heading.add_css_class("heading");
-        if *row > 0 {
+        if column.first_child().is_some() {
             heading.set_margin_top(10);
         }
-        grid.attach(&heading, 0, *row, 2, 1);
-        *row += 1;
+        column.append(&heading);
         for (keys, what) in rows {
-            let caps = gtk::Box::new(gtk::Orientation::Horizontal, 3);
+            let row = gtk::Box::new(gtk::Orientation::Horizontal, 12);
+            row.append(
+                &gtk::Label::builder()
+                    .label(*what)
+                    .xalign(0.0)
+                    .wrap(true)
+                    .hexpand(true)
+                    .build(),
+            );
+            let caps = gtk::Box::builder()
+                .orientation(gtk::Orientation::Horizontal)
+                .spacing(3)
+                .valign(gtk::Align::Center)
+                .build();
             for (n, alternative) in keys.split(" / ").enumerate() {
                 if n > 0 {
                     caps.append(&dim_label("/"));
@@ -1015,12 +1271,11 @@ fn shortcuts_popover(
                     caps.append(&cap);
                 }
             }
-            grid.attach(&caps, 0, *row, 1, 1);
-            grid.attach(&gtk::Label::builder().label(*what).xalign(0.0).build(), 1, *row, 1, 1);
-            *row += 1;
+            row.append(&caps);
+            column.append(&row);
         }
     }
     columns.append(&left);
     columns.append(&right);
-    gtk::Popover::builder().child(&columns).build()
+    columns
 }
